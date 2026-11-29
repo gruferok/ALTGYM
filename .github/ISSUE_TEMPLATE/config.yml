@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Документация проекта (docs/)
+    url: https://github.com/gruferok/ALTGYM/tree/main/docs
+    about: PRD, карта экранов, схема БД, архитектура и roadmap — прежде чем заводить issue, сверяйтесь с PRD
