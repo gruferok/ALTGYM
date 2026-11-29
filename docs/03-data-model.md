@@ -278,4 +278,127 @@ CREATE INDEX idx_exercises_name        ON exercises(name_ru, name_en);
 
 - Room schema v1 — полный объём MVP-таблиц; экспорт схемы JSON в VCS (`schemas/`), миграции обязательны с первого изменения.
 - Обратная совместимость: добавление полей — nullable/с дефолтом; переименования — только через `ALTER ... RENAME` + view в переходный период.
-- Сид-данные упражнений/мышц/шаблонов поставляются в APK как JSON-ассеты и заливаются транзакцией при первом запуске/обновлении (учитывать `base_exercise_id` для последующих обновлений каталога).
+- Сид-данные упражнений/мышц/шаблонов поставляются в APK как JSON-ассеты и заливаются транзакцией при первом запуске/обновлении (учитывать `base_exercise_id` для последующих обновлений каталога; правила защиты пользовательского — док. 07 §1.3).
+
+---
+
+## 5. Дополнения v1.1 — под функциональную реплику GymUp (док. 06)
+
+Расширения схемы, фиксирующие микро-механики из док. 06. Включаются в Room schema v1 (не откладывать).
+
+### 5.1. Перечисления
+
+```sql
+-- 9 режимов учёта подхода (док. 06 §1.2)
+MEASUREMENT_MODE: WEIGHT_REPS | BW_ADDED_REPS | BW_ASSISTED_REPS | REPS_ONLY |
+                  PAIRED_UNILATERAL_REPS | PLATES_BASE_REPS | TIME | DISTANCE_TIME | WEIGHT_DISTANCE_TIME
+-- тег типа подхода (док. 06 §1.5)
+SET_TAG: W (разминочный) | F (подводящий) | N (рабочий) | D (дроп-сет) |
+         X (отказной) | RP (отдых-пауза) | P (частичные) | C (читинг)
+-- сторона при унилатеральном
+SIDE: BOTH | LEFT | RIGHT
+-- роль мышцы в упражнении
+MUSCLE_ROLE: PRIMARY | SECONDARY | STABILIZER
+-- цвет тяжести (вычисляемый; хранится только при ручном override)
+SEVERITY: EASY | WORKING | HARD | LIMIT | WARMUP | FEEDER
+```
+
+### 5.2. sets — расширение
+
+| Поле (добавляется) | Тип | Описание |
+|---|---|---|
+| mode | TEXT | MEASUREMENT_MODE подхода (дублирует упражнение, если пользователь переключил на лету) |
+| side | TEXT? | SIDE — для PAIRED_UNILATERAL (BOTH/LEFT/RIGHT) |
+| reps_left / reps_right | INTEGER? | Повторы Л/П (унилатеральное) |
+| added_kg | REAL? | Доп. отягощение (режим 2) |
+| assist_kg | REAL? | Противовес (режим 3) |
+| bodyweight_snapshot_kg | REAL? | Вес тела на дату тренировки (снапшот для режимов 2/3/4/7) |
+| bw_coefficient_pct | REAL? | k % от веса тела (режим 4) или удержания (режим 7) |
+| base_machine_kg | REAL? | Базовый вес тренажёра (режим 6, снапшот на подход) |
+| plates_json | TEXT? | Конфигурация блинов на сторону (режим 6) |
+| per_side_kg | REAL? | Вес одного снаряда (режимы 5/9) |
+| working_weight_kg | REAL | **Вычисленный реальный рабочий вес** (формулы док. 06 §1.3) — хранится |
+| tonnage_kg | REAL | **Вычисленный тоннаж** (по режиму) — хранится; реплицируется в агрегаты |
+| reps_partial | INTEGER? | Частичные повторения (тег P) |
+| tag | TEXT | SET_TAG (W/F/N/D/X/RP/P/C) |
+| severity_override | TEXT? | SEVERITY — только если пользователь переопределил цвет вручную |
+| note | TEXT | **Set Note** — комментарий к подходу (уровень 3б, док. 06 §2) |
+| speed_kmh | REAL? | Режим 8 |
+| pace_min_per_km | REAL? | Режим 8 |
+| incline_pct | REAL? | Режим 8 |
+| calories_kcal | REAL? | Режим 8 |
+| heart_rate_avg | INTEGER? | Средний пульс (режим 8) |
+| rest_sec_used | INTEGER? | Фактический отдых после подхода (аналитика) |
+
+### 5.3. exercises — расширение
+
+| Поле (добавляется) | Тип | Описание |
+|---|---|---|
+| measurement_mode_default | TEXT | Режим учёта по умолчанию (1 из 9) |
+| base_machine_weight_kg | REAL? | Базовый вес тренажёра/саней (режим 6) |
+| default_weight_step_kg | REAL | Шаг кнопок +/− по умолчанию (0.25/0.5/1.0/2.0/2.5/5.0) |
+| bw_coefficient_default_pct | REAL? | k % от веса тела (режим 4; для статики — режим 7) |
+| user_pinned_note | TEXT? | **Pinned Exercise Note** — постоянная шпаргалка (уровень 1, док. 06 §2) |
+| is_favorite | INTEGER(0/1) | Избранное |
+| is_archived | INTEGER(0/1) | Архивация (скрыть из поиска, история сохраняется) |
+| merged_into_id | TEXT? FK→exercises | При merge дублей — ссылка на выжившее упражнение |
+| user_modified | INTEGER | Битовая маска изменённых пользователем полей (защита от затирания сид-миграцией, док. 07 §1.3) |
+
+Новая таблица **exercise_photos** (фото тренажёра из зала):
+
+| Поле | Тип |
+|---|---|
+| id | TEXT PK |
+| exercise_id | TEXT FK→exercises, INDEX |
+| local_path | TEXT |
+| sort_order | INTEGER |
+| created_at | INTEGER |
+
+### 5.4. exercise_muscles — расширение
+
+| Поле (добавляется) | Тип |
+|---|---|
+| role | TEXT | MUSCLE_ROLE (PRIMARY/SECONDARY/STABILIZER) — вместо неявной семантики `involvement` |
+
+### 5.5. program_days / program_exercises — расширение
+
+| Таблица | Поле | Тип | Описание |
+|---|---|---|---|
+| program_days | day_type | TEXT | REGULAR / SUPERSET / TRISET / GIANT / CIRCUIT |
+| program_days | rounds_count | INTEGER? | Число раундов (круговая) |
+| program_days | rest_small_sec | INTEGER? | Малый таймер (переход внутри блока/раунда) |
+| program_days | rest_big_sec | INTEGER? | Большой таймер (после блока/раунда) |
+| program_exercises | label | TEXT? | Метка A1/A2/A3 в блоке |
+| program_exercises | autofill_mode | TEXT? | Переопределение режима автоподстановки (A/B/C/D, док. 06 §1.4) |
+
+### 5.6. workouts — расширение
+
+| Поле (добавляется) | Тип | Описание |
+|---|---|---|
+| status | TEXT | + значение **PLANNED** (запланированная тренировка, док. 06 §4.2) |
+| planned_date | INTEGER? | Дата запланированной тренировки |
+| feeling_rating | INTEGER? | Самочувствие 1–5 (уровень 4 заметок) |
+| energy_rating | INTEGER? | Энергия 1–5 |
+| statics_tonnage_kg | REAL? | Отдельная строка «статика» в итогах (кг·сек, режим 7) |
+
+### 5.7. personal_records — расширение
+
+| Поле (добавляется) | Тип |
+|---|---|
+| kind | + MAX_TIME (статика), MAX_DISTANCE (кардио), BEST_PACE, BEST_KG_PER_M (прогулка фермера) |
+
+### 5.8. app_meta — новая таблица
+
+| Поле | Тип | Описание |
+|---|---|---|
+| key | TEXT PK | 'content_version', 'last_backup_at', … |
+| value | TEXT | |
+
+### 5.9. Индексы — дополнение
+
+```sql
+CREATE INDEX idx_sets_on_workout_user_mode ON sets(mode);
+CREATE INDEX idx_exercises_favorite        ON exercises(is_favorite, is_archived);
+CREATE INDEX idx_exphotos_exercise         ON exercise_photos(exercise_id);
+CREATE INDEX idx_workouts_planned          ON workouts(status, planned_date);
+```
