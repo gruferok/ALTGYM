@@ -1,0 +1,57 @@
+# ALTGYM — .gitignore (Android / Gradle / Kotlin)
+
+# --- Сборка ---
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+bin/
+gen/
+out/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# --- Gradle ---
+.gradle/
+gradle-app.setting
+
+# --- Локальная конфигурация (пути SDK, ключи) ---
+local.properties
+keystore.properties
+signing.properties
+
+# --- Keystore / подпись (секреты — никогда не коммитим) ---
+*.jks
+*.keystore
+play-store-credentials.json
+rustore-credentials.json
+
+# --- Android Studio / IntelliJ IDEA ---
+*.iml
+.idea/
+*.ipr
+*.iws
+captures/
+profiler/
+
+# --- Kotlin / KSP / kapt ---
+.kotlin/
+ksp/
+
+# --- NDK / native ---
+.externalNativeBuild/
+.cxx/
+
+# --- Тесты и отчёты ---
+reports/
+coverage/
+
+# --- Секреты сервисов (подключаются локально, выдаются в CI через Secrets) ---
+google-services.json
+agconnect-services.json
+
+# --- Логи и ОС ---
+*.log
+.DS_Store
+Thumbs.db
