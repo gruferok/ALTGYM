@@ -55,3 +55,12 @@ agconnect-services.json
 *.log
 .DS_Store
 Thumbs.db
+
+# --- Web / Vite / Node (ALTGYM Web) ---
+node_modules/
+dist/
+.env*
+!.env.example
+.aistudio/
+.playwright-cli/
+*.patch
