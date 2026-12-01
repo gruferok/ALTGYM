@@ -18,6 +18,7 @@ import type {
   CnsOverloadReport,
   WorkoutHistoryEntry,
 } from '../domain/types';
+import { resolveApiUrl } from '../utils/nativeBridge';
 
 interface IntensityAnalyticsPanelProps {
   report: WorkoutIntensityReport;
@@ -79,7 +80,7 @@ export function IntensityAnalyticsPanel({
     setIsLoadingReview(true);
     setAiError(null);
     try {
-      const res = await fetch('/api/ai/coach-review', {
+      const res = await fetch(resolveApiUrl('/api/ai/coach-review'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

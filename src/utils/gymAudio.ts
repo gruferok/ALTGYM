@@ -2,6 +2,8 @@
  * Procedural Web Audio mechanical sound effects & haptics for ALTGYM.
  * Zero external audio assets required.
  */
+import { triggerNativeHaptic } from './nativeBridge';
+
 let sharedAudioCtx: AudioContext | null = null;
 
 function getAudioContext(): AudioContext | null {
@@ -129,13 +131,14 @@ export function playCountdownCue(kind: 'tick' | 'finish') {
 }
 
 export function triggerHaptic(pattern: number | number[]) {
-  if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-    try {
-      navigator.vibrate(pattern);
-    } catch {
-      // Ignore on unsupported devices
-    }
-  }
+  const intensity = Array.isArray(pattern)
+    ? 'success'
+    : pattern >= 60
+      ? 'heavy'
+      : pattern <= 30
+        ? 'light'
+        : 'medium';
+  void triggerNativeHaptic(intensity);
 }
 
 export function speakRussianCue(text: string) {

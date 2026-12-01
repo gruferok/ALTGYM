@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   CheckCircle2,
@@ -13,12 +13,29 @@ import {
 } from 'lucide-react';
 import { SEED_EXERCISES } from './data/exercises';
 import { AiAssistantPanel, type ParsedVoiceCommand } from './components/AiAssistantPanel';
-import { IntensityAnalyticsPanel } from './components/IntensityAnalyticsPanel';
-import { ProgramChainBuilder } from './components/ProgramChainBuilder';
-import { RecoveryAndNutritionPanel } from './components/RecoveryAndNutritionPanel';
+import { OfflineIndicator, PWAInstallButton } from './components/PwaControls';
 import { SetExecutionRow } from './components/SetExecutionRow';
 import { formatSeconds, TimerChainRunner } from './components/TimerChainRunner';
-import { WeightStack3D, type Apparatus3DMode } from './components/WeightStack3D';
+import type { Apparatus3DMode } from './components/WeightStack3D';
+
+const WeightStack3D = lazy(() =>
+  import('./components/WeightStack3D').then((m) => ({ default: m.WeightStack3D })),
+);
+const IntensityAnalyticsPanel = lazy(() =>
+  import('./components/IntensityAnalyticsPanel').then((m) => ({
+    default: m.IntensityAnalyticsPanel,
+  })),
+);
+const ProgramChainBuilder = lazy(() =>
+  import('./components/ProgramChainBuilder').then((m) => ({
+    default: m.ProgramChainBuilder,
+  })),
+);
+const RecoveryAndNutritionPanel = lazy(() =>
+  import('./components/RecoveryAndNutritionPanel').then((m) => ({
+    default: m.RecoveryAndNutritionPanel,
+  })),
+);
 import { computeWorkoutIntensityReport } from './domain/intensity';
 import {
   computeAdaptiveNutritionTargets,
@@ -61,6 +78,12 @@ import {
   playStackClankSound,
   triggerHaptic,
 } from './utils/gymAudio';
+import {
+  cancelRestNotification,
+  initNativeShell,
+  scheduleRestNotification,
+  setScreenKeepAwake,
+} from './utils/nativeBridge';
 
 type ActiveTab = 'session' | 'analytics' | 'recovery' | 'builder';
 type MobileSessionPane = 'sets' | 'stack' | 'ai';
@@ -429,6 +452,11 @@ export default function App() {
     autoFailover,
   ]);
 
+  // Native Android StatusBar / shell initialization
+  useEffect(() => {
+    void initNativeShell();
+  }, []);
+
   // Active timer chain state
   const [activeStepIndex, setActiveStepIndex] = useState(0);
   const [isTimerRunning, setIsTimerRunning] = useState(false);
@@ -439,39 +467,78 @@ export default function App() {
     intraRestSec: 0,
     adjustments: [],
   }));
+  const lastTimerTickMsRef = useRef<number>(Date.now());
+  const timerNotifiedStepRef = useRef<number>(-1);
+  const lastAudioCountdownRef = useRef<number>(-1);
 
   useEffect(() => {
-    if (!isTimerRunning) return;
+    void setScreenKeepAwake(isTimerRunning);
+    if (!isTimerRunning) {
+      void cancelRestNotification();
+      return () => {
+        void setScreenKeepAwake(false);
+      };
+    }
+
+    lastTimerTickMsRef.current = Date.now();
+    lastAudioCountdownRef.current = -1;
+    const step = timerChain[activeStepIndex];
+    if (timerState.remainingSec > 3 && timerNotifiedStepRef.current !== activeStepIndex) {
+      timerNotifiedStepRef.current = activeStepIndex;
+      void scheduleRestNotification(
+        timerState.remainingSec,
+        'ALTGYM · Время отдыха вышло',
+        step?.exerciseName
+          ? `Переходите к подходу: ${step.exerciseName}`
+          : 'Готовьтесь к следующему подходу',
+      );
+    }
+
     const id = window.setInterval(() => {
+      const now = Date.now();
+      const deltaSec = Math.max(1, Math.floor((now - lastTimerTickMsRef.current) / 1000));
+      lastTimerTickMsRef.current += deltaSec * 1000;
+
       setTimerState((prev) => {
-        const nextRem = prev.remainingSec - 1;
-        if (nextRem === 3 || nextRem === 2 || nextRem === 1) {
-          if (!isAudioMuted) playCountdownCue('tick');
-          triggerHaptic(30);
-        }
-        if (nextRem <= 0) {
-          if (!isAudioMuted) playCountdownCue('finish');
-          triggerHaptic([80, 60, 120]);
-          setIsTimerRunning(false);
-          return {
-            ...prev,
-            remainingSec: 0,
-            elapsedSec: prev.elapsedSec + 1,
-          };
-        }
+        if (prev.remainingSec <= 0) return prev;
+        const nextRem = Math.max(0, prev.remainingSec - deltaSec);
         return {
           ...prev,
           remainingSec: nextRem,
-          elapsedSec: prev.elapsedSec + 1,
+          elapsedSec: prev.elapsedSec + Math.min(deltaSec, prev.remainingSec),
         };
       });
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [isTimerRunning, isAudioMuted]);
+    }, 500);
+
+    return () => {
+      window.clearInterval(id);
+      void setScreenKeepAwake(false);
+    };
+  }, [isTimerRunning, activeStepIndex, timerChain]);
+
+  // Clean side-effects outside React state updater (avoids StrictMode double-triggers)
+  useEffect(() => {
+    if (!isTimerRunning) return;
+    const rem = timerState.remainingSec;
+    if (rem === lastAudioCountdownRef.current) return;
+    lastAudioCountdownRef.current = rem;
+
+    if (rem === 3 || rem === 2 || rem === 1) {
+      if (!isAudioMuted) playCountdownCue('tick');
+      triggerHaptic(30);
+    } else if (rem <= 0) {
+      if (!isAudioMuted) playCountdownCue('finish');
+      triggerHaptic([80, 60, 120]);
+      setIsTimerRunning(false);
+      void cancelRestNotification();
+    }
+  }, [isTimerRunning, timerState.remainingSec, isAudioMuted]);
 
   const jumpToChainStep = (index: number, autoStart = false) => {
     const safeIdx = Math.max(0, Math.min(index, Math.max(0, timerChain.length - 1)));
     const step = timerChain[safeIdx];
+    timerNotifiedStepRef.current = -1;
+    lastTimerTickMsRef.current = Date.now();
     setActiveStepIndex(safeIdx);
     setTimerState({
       plannedSec: step?.plannedSec ?? 90,
@@ -608,21 +675,26 @@ export default function App() {
   }, [currentItem, activeTargetSet, workoutHistory, cnsReport]);
 
   const updateSet = (workoutExerciseId: string, setId: string, patch: Partial<WorkoutSet>) => {
+    const currentList = setsByExercise[workoutExerciseId] ?? [];
+    const target = currentList.find((s) => s.id === setId);
+    if (target) {
+      const nextPreview = computeWorkingWeightAndTonnage({ ...target, ...patch });
+      if (nextPreview.workingWeightKg !== target.workingWeightKg && !isAudioMuted) {
+        playPlatePinSound(
+          nextPreview.workingWeightKg,
+          nextPreview.workingWeightKg >= target.workingWeightKg ? 'up' : 'down',
+        );
+      }
+    }
+
     setSetsByExercise((prev) => {
       const list = prev[workoutExerciseId] ?? [];
       return {
         ...prev,
         [workoutExerciseId]: list.map((s) => {
           if (s.id !== setId) return s;
-          const prevWeight = s.workingWeightKg;
           const merged = { ...s, ...patch };
           const computed = computeWorkingWeightAndTonnage(merged);
-          if (computed.workingWeightKg !== prevWeight && !isAudioMuted) {
-            playPlatePinSound(
-              computed.workingWeightKg,
-              computed.workingWeightKg >= prevWeight ? 'up' : 'down',
-            );
-          }
           return {
             ...merged,
             workingWeightKg: computed.workingWeightKg,
@@ -949,9 +1021,9 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#050507] text-white antialiased">
-      {/* Top App Bar: Mobile compact (52px) + Desktop 3-Zone Bar */}
-      <header className="sticky top-0 z-30 h-13 md:h-auto border-b border-zinc-800/80 bg-black/95 backdrop-blur-md">
-        <div className="mx-auto flex h-full max-w-7xl items-center justify-between gap-4 px-4 md:px-6 md:py-3.5">
+      {/* Top App Bar: Mobile compact + Safe Area + Desktop 3-Zone Bar */}
+      <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-black/95 pt-[env(safe-area-inset-top)] backdrop-blur-md">
+        <div className="mx-auto flex h-13 md:h-auto max-w-7xl items-center justify-between gap-3 px-4 md:px-6 md:py-3.5">
           <a
             href="#top"
             onClick={(e) => {
@@ -1019,22 +1091,25 @@ export default function App() {
             </button>
           </nav>
 
-          <button
-            type="button"
-            onClick={handleLaunchFromBuilder}
-            aria-label="Сбросить сессию"
-            className="flex h-9 md:h-auto items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 md:px-3.5 md:py-2 text-xs font-medium text-white transition-colors hover:border-pink-500/50 hover:bg-zinc-900 whitespace-nowrap shrink-0"
-          >
-            <RotateCcw className="h-3.5 w-3.5 text-pink-400 md:hidden" />
-            <span className="hidden md:inline">Сбросить сессию</span>
-            <span className="md:hidden">Сброс</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
+            <button
+              type="button"
+              onClick={handleLaunchFromBuilder}
+              aria-label="Сбросить сессию"
+              className="flex h-9 md:h-auto items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 md:px-3.5 md:py-2 text-xs font-medium text-white transition-colors hover:border-pink-500/50 hover:bg-zinc-900 whitespace-nowrap shrink-0"
+            >
+              <RotateCcw className="h-3.5 w-3.5 text-pink-400 md:hidden" />
+              <span className="hidden md:inline">Сбросить сессию</span>
+              <span className="md:hidden">Сброс</span>
+            </button>
+          </div>
         </div>
       </header>
 
       <main
         id="top"
-        className="mx-auto flex w-full max-w-7xl flex-col gap-5 overflow-x-clip px-4 py-5 pb-24 md:gap-6 md:px-6 md:py-8 md:pb-8"
+        className="mx-auto flex w-full max-w-7xl flex-col gap-5 overflow-x-clip px-4 py-5 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:gap-6 md:px-6 md:py-8 md:pb-8"
       >
         {statusNotice && (
           <div className="flex items-center gap-2 rounded-xl border border-pink-500/40 bg-pink-950/25 px-3.5 py-2 text-xs text-pink-200">
@@ -1089,63 +1164,87 @@ export default function App() {
         )}
 
         {activeTab === 'builder' ? (
-          <ProgramChainBuilder
-            exercisesCatalog={SEED_EXERCISES}
-            programItems={programItems}
-            generatedChain={timerChain}
-            onUpdateItem={handleUpdateProgramItem}
-            onAddExercise={handleAddProgramExercise}
-            onRemoveItem={handleRemoveProgramExercise}
-            onStartSession={handleLaunchFromBuilder}
-          />
+          <Suspense
+            fallback={
+              <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-6 text-sm text-zinc-400">
+                Загрузка конструктора программы...
+              </div>
+            }
+          >
+            <ProgramChainBuilder
+              exercisesCatalog={SEED_EXERCISES}
+              programItems={programItems}
+              generatedChain={timerChain}
+              onUpdateItem={handleUpdateProgramItem}
+              onAddExercise={handleAddProgramExercise}
+              onRemoveItem={handleRemoveProgramExercise}
+              onStartSession={handleLaunchFromBuilder}
+            />
+          </Suspense>
         ) : activeTab === 'analytics' ? (
-          <IntensityAnalyticsPanel
-            report={intensityReport}
-            cnsReport={cnsReport}
-            exerciseNames={programItems.map((i) => i.exercise.nameRu)}
-            history={workoutHistory}
-            cnsTrend={cnsTrendAndAuto.points}
-            suggestedProfile={cnsTrendAndAuto.suggestedProfile}
-            gatewayProfileId={gatewayProfileId}
-            autoFailover={autoFailover}
-            onApplyAutoAdaptation={(prof) => {
-              setAdaptationProfile(prof);
-              showNotice('Профиль адаптации откалиброван по вашей истории');
-            }}
-            onFinishWorkoutToHistory={handleFinishWorkoutToHistory}
-            onExportBackup={handleExportBackup}
-            onImportBackup={handleImportBackup}
-          />
+          <Suspense
+            fallback={
+              <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-6 text-sm text-zinc-400">
+                Загрузка аналитики и ЦНС...
+              </div>
+            }
+          >
+            <IntensityAnalyticsPanel
+              report={intensityReport}
+              cnsReport={cnsReport}
+              exerciseNames={programItems.map((i) => i.exercise.nameRu)}
+              history={workoutHistory}
+              cnsTrend={cnsTrendAndAuto.points}
+              suggestedProfile={cnsTrendAndAuto.suggestedProfile}
+              gatewayProfileId={gatewayProfileId}
+              autoFailover={autoFailover}
+              onApplyAutoAdaptation={(prof) => {
+                setAdaptationProfile(prof);
+                showNotice('Профиль адаптации откалиброван по вашей истории');
+              }}
+              onFinishWorkoutToHistory={handleFinishWorkoutToHistory}
+              onExportBackup={handleExportBackup}
+              onImportBackup={handleImportBackup}
+            />
+          </Suspense>
         ) : activeTab === 'recovery' ? (
-          <RecoveryAndNutritionPanel
-            activities={extraActivities}
-            sleepLogs={sleepLogs}
-            meals={meals}
-            adaptationProfile={adaptationProfile}
-            cnsReport={cnsReport}
-            spaTemplates={spaTemplates}
-            adaptiveNutrition={adaptiveNutrition}
-            bodyweightKg={bodyweightKg}
-            gatewayProfileId={gatewayProfileId}
-            autoFailover={autoFailover}
-            onChangeBodyweightKg={setBodyweightKg}
-            onApplySpaTemplate={handleApplySpaTemplate}
-            onSaveCurrentAsTemplate={handleSaveCurrentAsTemplate}
-            onRemoveSpaTemplate={(id) =>
-              setSpaTemplates((prev) => prev.filter((t) => t.id !== id))
+          <Suspense
+            fallback={
+              <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-6 text-sm text-zinc-400">
+                Загрузка модуля СПА, сна и питания...
+              </div>
             }
-            onAddActivity={(act) => setExtraActivities((prev) => [act, ...prev])}
-            onRemoveActivity={(id) =>
-              setExtraActivities((prev) => prev.filter((a) => a.id !== id))
-            }
-            onAddSleep={(s) => setSleepLogs((prev) => [s, ...prev])}
-            onRemoveSleep={(id) => setSleepLogs((prev) => prev.filter((s) => s.id !== id))}
-            onUpdateProfile={(patch) =>
-              setAdaptationProfile((prev) => ({ ...prev, ...patch }))
-            }
-            onAddMeal={(meal) => setMeals((prev) => [meal, ...prev])}
-            onRemoveMeal={(id) => setMeals((prev) => prev.filter((m) => m.id !== id))}
-          />
+          >
+            <RecoveryAndNutritionPanel
+              activities={extraActivities}
+              sleepLogs={sleepLogs}
+              meals={meals}
+              adaptationProfile={adaptationProfile}
+              cnsReport={cnsReport}
+              spaTemplates={spaTemplates}
+              adaptiveNutrition={adaptiveNutrition}
+              bodyweightKg={bodyweightKg}
+              gatewayProfileId={gatewayProfileId}
+              autoFailover={autoFailover}
+              onChangeBodyweightKg={setBodyweightKg}
+              onApplySpaTemplate={handleApplySpaTemplate}
+              onSaveCurrentAsTemplate={handleSaveCurrentAsTemplate}
+              onRemoveSpaTemplate={(id) =>
+                setSpaTemplates((prev) => prev.filter((t) => t.id !== id))
+              }
+              onAddActivity={(act) => setExtraActivities((prev) => [act, ...prev])}
+              onRemoveActivity={(id) =>
+                setExtraActivities((prev) => prev.filter((a) => a.id !== id))
+              }
+              onAddSleep={(s) => setSleepLogs((prev) => [s, ...prev])}
+              onRemoveSleep={(id) => setSleepLogs((prev) => prev.filter((s) => s.id !== id))}
+              onUpdateProfile={(patch) =>
+                setAdaptationProfile((prev) => ({ ...prev, ...patch }))
+              }
+              onAddMeal={(meal) => setMeals((prev) => [meal, ...prev])}
+              onRemoveMeal={(id) => setMeals((prev) => prev.filter((m) => m.id !== id))}
+            />
+          </Suspense>
         ) : (
           <div className="grid gap-5 lg:grid-cols-12 lg:gap-6">
             {/* Mobile Live Timer & Tool Switcher */}
@@ -1389,16 +1488,24 @@ export default function App() {
               } min-w-0 lg:flex flex-col gap-5 lg:col-span-5`}
             >
               <div className={mobilePane === 'stack' ? 'block' : 'hidden lg:block'}>
-                <WeightStack3D
-                  weightKg={activeStackWeightKg}
-                  exerciseName={currentItem?.exercise.nameRu ?? 'Блочный стек'}
-                  weightStepKg={currentItem?.exercise.defaultWeightStepKg ?? 5}
-                  defaultApparatusMode={inferApparatusMode(currentItem?.exercise.equipment)}
-                  liftTrigger={stackLiftTrigger}
-                  isMuted={isAudioMuted}
-                  onToggleMute={() => setIsAudioMuted((m) => !m)}
-                  onAdjustWeight={handleAdjustStackWeight}
-                />
+                <Suspense
+                  fallback={
+                    <div className="flex h-64 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-950 text-xs text-zinc-400">
+                      Инициализация 3D-тренажёра...
+                    </div>
+                  }
+                >
+                  <WeightStack3D
+                    weightKg={activeStackWeightKg}
+                    exerciseName={currentItem?.exercise.nameRu ?? 'Блочный стек'}
+                    weightStepKg={currentItem?.exercise.defaultWeightStepKg ?? 5}
+                    defaultApparatusMode={inferApparatusMode(currentItem?.exercise.equipment)}
+                    liftTrigger={stackLiftTrigger}
+                    isMuted={isAudioMuted}
+                    onToggleMute={() => setIsAudioMuted((m) => !m)}
+                    onAdjustWeight={handleAdjustStackWeight}
+                  />
+                </Suspense>
               </div>
 
               <div className={mobilePane === 'stack' ? 'block' : 'hidden lg:block'}>
@@ -1435,15 +1542,17 @@ export default function App() {
         )}
       </main>
 
+      <OfflineIndicator />
+
       {/* Mobile Bottom Tab Bar */}
       <nav
         aria-label="Мобильная навигация"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 grid h-16 grid-cols-4 border-t border-zinc-800 bg-black/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 grid min-h-16 grid-cols-4 border-t border-zinc-800 bg-black/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
       >
         <button
           type="button"
           onClick={() => setActiveTab('session')}
-          className={`flex flex-col items-center justify-center gap-1 min-h-[44px] transition-colors ${
+          className={`flex flex-col items-center justify-center gap-1 min-h-[48px] py-1.5 transition-colors ${
             activeTab === 'session' ? 'text-pink-400' : 'text-zinc-400'
           }`}
         >
@@ -1453,7 +1562,7 @@ export default function App() {
         <button
           type="button"
           onClick={() => setActiveTab('analytics')}
-          className={`flex flex-col items-center justify-center gap-1 min-h-[44px] transition-colors ${
+          className={`flex flex-col items-center justify-center gap-1 min-h-[48px] py-1.5 transition-colors ${
             activeTab === 'analytics' ? 'text-pink-400' : 'text-zinc-400'
           }`}
         >
@@ -1463,7 +1572,7 @@ export default function App() {
         <button
           type="button"
           onClick={() => setActiveTab('recovery')}
-          className={`flex flex-col items-center justify-center gap-1 min-h-[44px] transition-colors ${
+          className={`flex flex-col items-center justify-center gap-1 min-h-[48px] py-1.5 transition-colors ${
             activeTab === 'recovery' ? 'text-pink-400' : 'text-zinc-400'
           }`}
         >
@@ -1473,7 +1582,7 @@ export default function App() {
         <button
           type="button"
           onClick={() => setActiveTab('builder')}
-          className={`flex flex-col items-center justify-center gap-1 min-h-[44px] transition-colors ${
+          className={`flex flex-col items-center justify-center gap-1 min-h-[48px] py-1.5 transition-colors ${
             activeTab === 'builder' ? 'text-pink-400' : 'text-zinc-400'
           }`}
         >

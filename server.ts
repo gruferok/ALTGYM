@@ -137,6 +137,29 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '12mb' }));
 
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    const allowedOrigins = new Set([
+      'capacitor://localhost',
+      'https://localhost',
+      'http://localhost',
+      'http://localhost:3000',
+      'http://127.0.0.1:3000',
+      ...(process.env.APP_URL ? [process.env.APP_URL.replace(/\/+$/, '')] : []),
+      ...(process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',').map((s) => s.trim()) : []),
+    ]);
+    if (origin && (allowedOrigins.has(origin) || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin))) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+    }
+    if (req.method === 'OPTIONS') {
+      return res.sendStatus(204);
+    }
+    next();
+  });
+
   // 0. Non-secret server gateway profiles & live ping latency check
   app.get('/api/ai/gateways', (_req, res) => {
     const gateways = loadServerGateways();

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   BookmarkPlus,
   Camera,
@@ -32,6 +32,7 @@ import type {
   SleepType,
   SpaTemplate,
 } from '../domain/types';
+import { resolveApiUrl } from '../utils/nativeBridge';
 
 interface RecoveryAndNutritionPanelProps {
   activities: ExtraActivityLog[];
@@ -63,6 +64,36 @@ function fileToDataUrl(file: File): Promise<string> {
     reader.onloadend = () => resolve(String(reader.result || ''));
     reader.onerror = () => reject(new Error('Не удалось прочитать фото.'));
     reader.readAsDataURL(file);
+  });
+}
+
+function compressDataUrl(
+  sourceDataUrl: string,
+  maxSidePx: number,
+  quality: number,
+): Promise<{ dataUrl: string; mimeType: string }> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, maxSidePx / Math.max(img.width || 1, img.height || 1));
+      const w = Math.max(1, Math.round((img.width || maxSidePx) * scale));
+      const h = Math.max(1, Math.round((img.height || maxSidePx) * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve({ dataUrl: sourceDataUrl, mimeType: 'image/jpeg' });
+        return;
+      }
+      ctx.drawImage(img, 0, 0, w, h);
+      resolve({
+        dataUrl: canvas.toDataURL('image/jpeg', quality),
+        mimeType: 'image/jpeg',
+      });
+    };
+    img.onerror = () => resolve({ dataUrl: sourceDataUrl, mimeType: 'image/jpeg' });
+    img.src = sourceDataUrl;
   });
 }
 
@@ -129,6 +160,13 @@ export function RecoveryAndNutritionPanel({
   const mealVideoRef = useRef<HTMLVideoElement | null>(null);
   const mealStreamRef = useRef<MediaStream | null>(null);
   const [isMealCameraOpen, setIsMealCameraOpen] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      mealStreamRef.current?.getTracks().forEach((t) => t.stop());
+      mealStreamRef.current = null;
+    };
+  }, []);
 
   // Manual quick meal fallback
   const [manualTitle, setManualTitle] = useState('');
@@ -198,17 +236,21 @@ export function RecoveryAndNutritionPanel({
     });
   };
 
-  const analyzeMealPhoto = async (dataUrl: string, mimeType: string) => {
+  const analyzeMealPhoto = async (rawUrl: string) => {
     setIsAnalyzingMeal(true);
     setMealError(null);
-    const b64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
     try {
-      const res = await fetch('/api/ai/analyze-meal', {
+      const [aiImage, thumbImage] = await Promise.all([
+        compressDataUrl(rawUrl, 800, 0.82),
+        compressDataUrl(rawUrl, 180, 0.65),
+      ]);
+      const b64 = aiImage.dataUrl.includes(',') ? aiImage.dataUrl.split(',')[1] : aiImage.dataUrl;
+      const res = await fetch(resolveApiUrl('/api/ai/analyze-meal'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           imageBase64: b64,
-          mimeType,
+          mimeType: aiImage.mimeType,
           noteRu: mealNote.trim() || undefined,
           gatewayProfileId,
           autoFailover,
@@ -228,7 +270,7 @@ export function RecoveryAndNutritionPanel({
         totalFatG: Math.round((Number(parsed.totalFatG) || 0) * 10) / 10,
         totalCarbsG: Math.round((Number(parsed.totalCarbsG) || 0) * 10) / 10,
         confidenceNoteRu: parsed.confidenceNoteRu || null,
-        photoDataUrl: dataUrl,
+        photoDataUrl: thumbImage.dataUrl,
         loggedAt: Date.now(),
       });
       setMealNote('');
@@ -243,7 +285,7 @@ export function RecoveryAndNutritionPanel({
     const file = e.target.files?.[0];
     if (!file) return;
     const dataUrl = await fileToDataUrl(file);
-    await analyzeMealPhoto(dataUrl, file.type || 'image/jpeg');
+    await analyzeMealPhoto(dataUrl);
     e.target.value = '';
   };
 
@@ -282,7 +324,7 @@ export function RecoveryAndNutritionPanel({
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-    await analyzeMealPhoto(dataUrl, 'image/jpeg');
+    await analyzeMealPhoto(dataUrl);
   };
 
   const handleAddManualMeal = (e: React.FormEvent) => {

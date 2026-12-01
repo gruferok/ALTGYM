@@ -19,6 +19,12 @@ import type {
   SetTag,
 } from '../domain/types';
 import { speakRussianCue } from '../utils/gymAudio';
+import {
+  getRemoteGatewayBaseUrl,
+  isCapacitorNative,
+  resolveApiUrl,
+  setRemoteGatewayBaseUrl,
+} from '../utils/nativeBridge';
 
 export interface ParsedVoiceCommand {
   action: 'LOG_REST' | 'ADJUST_TIMER' | 'UPDATE_SET' | 'CONFIRM_SET';
@@ -109,6 +115,8 @@ export function AiAssistantPanel({
   const [gateways, setGateways] = useState<AiGatewayPublicInfo[]>([]);
   const [pingResults, setPingResults] = useState<GatewayPingResult[] | null>(null);
   const [isTestingPing, setIsTestingPing] = useState(false);
+  const [remoteServerUrl, setRemoteServerUrl] = useState(() => getRemoteGatewayBaseUrl());
+  const isNativeApk = isCapacitorNative();
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -129,7 +137,7 @@ export function AiAssistantPanel({
 
   useEffect(() => {
     let active = true;
-    fetch('/api/ai/gateways')
+    fetch(resolveApiUrl('/api/ai/gateways'))
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (active && data && Array.isArray(data.gateways)) {
@@ -140,7 +148,7 @@ export function AiAssistantPanel({
     return () => {
       active = false;
     };
-  }, []);
+  }, [remoteServerUrl]);
 
   useEffect(() => {
     return () => {
@@ -198,7 +206,10 @@ export function AiAssistantPanel({
           setLiveHoldSec(Math.round((stillAccumMs / 1000) * 10) / 10);
         }
       }
-      prevFrame = new Uint8ClampedArray(data);
+      if (!prevFrame) {
+        prevFrame = new Uint8ClampedArray(data.length);
+      }
+      prevFrame.set(data);
     }, 120);
 
     return () => window.clearInterval(interval);
@@ -207,7 +218,7 @@ export function AiAssistantPanel({
   const handleTestGateways = async () => {
     setIsTestingPing(true);
     try {
-      const res = await fetch('/api/ai/gateways/test', {
+      const res = await fetch(resolveApiUrl('/api/ai/gateways/test'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ gatewayProfileId: 'all' }),
@@ -234,7 +245,7 @@ export function AiAssistantPanel({
     setIsParsing(true);
     setVoiceError(null);
     try {
-      const res = await fetch('/api/ai/parse-command', {
+      const res = await fetch(resolveApiUrl('/api/ai/parse-command'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -368,7 +379,7 @@ export function AiAssistantPanel({
     setIsAnalyzingFrame(true);
     setVisionError(null);
     try {
-      const res = await fetch('/api/ai/analyze-movement', {
+      const res = await fetch(resolveApiUrl('/api/ai/analyze-movement'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -511,6 +522,19 @@ export function AiAssistantPanel({
             </option>
           ))}
         </select>
+
+        {isNativeApk && (
+          <div className="flex items-center gap-1.5">
+            <input
+              type="url"
+              value={remoteServerUrl}
+              onChange={(e) => setRemoteServerUrl(setRemoteGatewayBaseUrl(e.target.value))}
+              placeholder="URL вашего AI-сервера (https://...)"
+              aria-label="URL серверного прокси ALTGYM"
+              className="h-8 min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 text-[11px] text-white placeholder:text-zinc-500"
+            />
+          </div>
+        )}
 
         {pingResults && (
           <div className="flex flex-wrap gap-2 font-mono-num text-[11px]">
