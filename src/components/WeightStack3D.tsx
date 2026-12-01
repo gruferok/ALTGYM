@@ -182,6 +182,15 @@ export function WeightStack3D({
       renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     }
 
+    let lastCanvasW = initialW;
+    let lastCanvasH = initialH;
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      setHasWebGL(false);
+    };
+    renderer.domElement.addEventListener('webglcontextlost', onContextLost);
+
     container.replaceChildren(renderer.domElement);
 
     const scene = new THREE.Scene();
@@ -773,6 +782,9 @@ export function WeightStack3D({
         if (entry.contentRect.width < 10 || entry.contentRect.height < 10) continue;
         const w = Math.max(200, Math.floor(entry.contentRect.width));
         const h = Math.max(200, Math.floor(entry.contentRect.height));
+        if (w === lastCanvasW && h === lastCanvasH) continue;
+        lastCanvasW = w;
+        lastCanvasH = h;
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
         renderer.setSize(w, h);
@@ -788,6 +800,7 @@ export function WeightStack3D({
       window.cancelAnimationFrame(frameId);
       window.clearTimeout(frameId);
       resizeObserver.disconnect();
+      renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       controls.removeEventListener('start', onControlsStart);
       controls.removeEventListener('change', onControlsChange);
       controls.removeEventListener('end', onControlsEnd);
@@ -902,7 +915,7 @@ export function WeightStack3D({
             ref={mountRef}
             data-testid="weight-stack-canvas-host"
             data-apparatus-mode={apparatusMode}
-            className="h-full w-full cursor-grab active:cursor-grabbing"
+            className="h-full w-full touch-none cursor-grab active:cursor-grabbing"
           />
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-1 p-4 text-center text-xs text-zinc-400">
