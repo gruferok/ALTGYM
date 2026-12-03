@@ -1,18 +1,23 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BarChart3,
+  BookOpen,
+  CalendarDays,
   CheckCircle2,
+  ClipboardList,
   Dumbbell,
+  MoreHorizontal,
   Pause,
   Play,
   Plus,
   RotateCcw,
-  Sliders,
+  Search,
   Sparkles,
   Waves,
+  X,
 } from 'lucide-react';
 import { SEED_EXERCISES } from './data/exercises';
 import { AiAssistantPanel, type ParsedVoiceCommand } from './components/AiAssistantPanel';
+import { HomeDashboard } from './components/HomeDashboard';
 import { OfflineIndicator, PWAInstallButton } from './components/PwaControls';
 import { SetExecutionRow } from './components/SetExecutionRow';
 import { formatSeconds, TimerChainRunner } from './components/TimerChainRunner';
@@ -36,12 +41,17 @@ const RecoveryAndNutritionPanel = lazy(() =>
     default: m.RecoveryAndNutritionPanel,
   })),
 );
+const ExerciseDirectoryPanel = lazy(() =>
+  import('./components/ExerciseDirectoryPanel').then((m) => ({
+    default: m.ExerciseDirectoryPanel,
+  })),
+);
 import { computeWorkoutIntensityReport } from './domain/intensity';
 import {
   computeAdaptiveNutritionTargets,
   computeCnsTrendAndAutoProfile,
   DEFAULT_SPA_TEMPLATES,
-  INITIAL_WORKOUT_HISTORY,
+  HOME_SEED_WORKOUT_HISTORY,
   suggestSmartProgression,
 } from './domain/progression';
 import {
@@ -85,9 +95,12 @@ import {
   setScreenKeepAwake,
 } from './utils/nativeBridge';
 
-type ActiveTab = 'session' | 'analytics' | 'recovery' | 'builder';
+type ActiveTab = 'home' | 'diaries' | 'references' | 'more';
+type DiaryPane = 'workout' | 'recovery' | 'history';
+type ReferencePane = 'catalog' | 'builder' | 'calculators';
 type MobileSessionPane = 'sets' | 'stack' | 'ai';
 
+const STORAGE_KEY_V3 = 'altgym_state_v3';
 const STORAGE_KEY_V2 = 'altgym_state_v2';
 const STORAGE_KEY_V1 = 'altgym_state_v1';
 
@@ -277,7 +290,7 @@ function buildSetsForProgram(
         amplitude: pe.amplitude ?? 'FULL',
         endPauseSec: pe.endPauseSec ?? 0,
         rpe: 8.5,
-        isDone: i === 0 && pe.position === 1,
+        isDone: false,
         tag: 'N',
         weightKg: mode === 'PLATES_BASE_REPS' ? null : baseWeight,
         perSideKg: mode === 'PAIRED_UNILATERAL_REPS' ? baseWeight : null,
@@ -289,7 +302,7 @@ function buildSetsForProgram(
         repsRight: pe.targetRepsMin ?? 10,
         timeSec: pe.targetTimeSec ?? 45,
         plannedRestSec: pe.restSec,
-        restSecUsed: i === 0 && pe.position === 1 ? pe.restSec : null,
+        restSecUsed: null,
         workingWeightKg: 0,
         tonnageKg: 0,
       };
@@ -322,8 +335,16 @@ interface PersistedState {
 function loadPersistedState(): PersistedState | null {
   if (typeof window === 'undefined') return null;
   try {
+    const rawV3 = window.localStorage.getItem(STORAGE_KEY_V3);
+    if (rawV3) return JSON.parse(rawV3) as PersistedState;
     const rawV2 = window.localStorage.getItem(STORAGE_KEY_V2);
-    if (rawV2) return JSON.parse(rawV2) as PersistedState;
+    if (rawV2) {
+      const parsed = JSON.parse(rawV2) as PersistedState;
+      if (parsed.workoutHistory && parsed.workoutHistory.length <= 2) {
+        parsed.workoutHistory = HOME_SEED_WORKOUT_HISTORY;
+      }
+      return parsed;
+    }
     const rawV1 = window.localStorage.getItem(STORAGE_KEY_V1);
     if (rawV1) return JSON.parse(rawV1) as PersistedState;
     return null;
@@ -333,17 +354,23 @@ function loadPersistedState(): PersistedState | null {
 }
 
 const TAB_TITLES_RU: Record<ActiveTab, string> = {
-  session: 'Тренировка',
-  analytics: 'Аналитика и ЦНС',
-  recovery: 'СПА, сон и питание',
-  builder: 'Конструктор дня',
+  home: 'Главный',
+  diaries: 'Дневники',
+  references: 'Справочники',
+  more: 'Ещё',
 };
 
 export default function App() {
   const saved = useMemo(() => loadPersistedState(), []);
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>('session');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('home');
+  const [diaryPane, setDiaryPane] = useState<DiaryPane>('workout');
+  const [refPane, setRefPane] = useState<ReferencePane>('catalog');
   const [mobilePane, setMobilePane] = useState<MobileSessionPane>('sets');
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [isQuickMenuOpen, setIsQuickMenuOpen] = useState(false);
+
   const [programExercises, setProgramExercises] = useState<ProgramExercise[]>(
     () => saved?.programExercises ?? INITIAL_PROGRAM_EXERCISES,
   );
@@ -399,7 +426,7 @@ export default function App() {
     () => saved?.adaptationProfile ?? DEFAULT_ADAPTATION_PROFILE,
   );
   const [workoutHistory, setWorkoutHistory] = useState<WorkoutHistoryEntry[]>(
-    () => saved?.workoutHistory ?? INITIAL_WORKOUT_HISTORY,
+    () => saved?.workoutHistory ?? HOME_SEED_WORKOUT_HISTORY,
   );
   const [spaTemplates, setSpaTemplates] = useState<SpaTemplate[]>(
     () => saved?.spaTemplates ?? DEFAULT_SPA_TEMPLATES,
@@ -434,7 +461,7 @@ export default function App() {
         gatewayProfileId,
         autoFailover,
       };
-      window.localStorage.setItem(STORAGE_KEY_V2, JSON.stringify(payload));
+      window.localStorage.setItem(STORAGE_KEY_V3, JSON.stringify(payload));
     } catch {
       // Ignore quota errors
     }
@@ -583,6 +610,12 @@ export default function App() {
       },
     };
     setProgramExercises((prev) => [...prev, nextItem]);
+    const newSets = buildSetsForProgram([{ programExercise: nextItem, exercise: ex }]);
+    setSetsByExercise((prev) => ({
+      ...prev,
+      ...newSets,
+    }));
+    showNotice(`Добавлено в тренировку: ${ex.nameRu}`);
   };
 
   const handleRemoveProgramExercise = (id: string) => {
@@ -595,7 +628,8 @@ export default function App() {
     sessionStartRef.current = Date.now();
     jumpToChainStep(0, false);
     setMobilePane('sets');
-    setActiveTab('session');
+    setDiaryPane('workout');
+    setActiveTab('diaries');
   };
 
   const currentItem = programItems[selectedExerciseIdx] ?? programItems[0] ?? null;
@@ -604,9 +638,17 @@ export default function App() {
     currentSets.find((s) => !s.isDone) ?? currentSets[currentSets.length - 1] ?? null;
   const activeStackWeightKg = activeTargetSet?.workingWeightKg ?? 24;
 
+  const addedExerciseIds = useMemo(
+    () => new Set(programExercises.map((pe) => pe.exerciseId)),
+    [programExercises],
+  );
+
   const allWorkoutSets = useMemo(
-    () => Object.values(setsByExercise).flat(),
-    [setsByExercise],
+    () => Object.entries(setsByExercise).flatMap(([peId, list]) => {
+      const pe = programExercises.find((p) => p.id === peId);
+      return list.map((s) => ({ ...s, exerciseId: pe?.exerciseId }));
+    }),
+    [setsByExercise, programExercises],
   );
 
   const intensityReport = useMemo(
@@ -1018,90 +1060,119 @@ export default function App() {
   };
 
   const activeStep = timerChain[activeStepIndex] ?? null;
+  const isActiveWorkoutView = activeTab === 'diaries' && diaryPane === 'workout';
+
+  const searchResults = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const exercises = q
+      ? SEED_EXERCISES.filter(
+          (ex) =>
+            ex.nameRu.toLowerCase().includes(q) ||
+            ex.nameEn.toLowerCase().includes(q) ||
+            ex.aliases.some((a) => a.toLowerCase().includes(q)),
+        ).slice(0, 8)
+      : SEED_EXERCISES.slice(0, 6);
+    const sessions = q
+      ? workoutHistory.filter((h) => h.title.toLowerCase().includes(q)).slice(0, 4)
+      : workoutHistory.slice(0, 3);
+    return { exercises, sessions };
+  }, [searchQuery, workoutHistory]);
 
   return (
     <div className="min-h-screen bg-[#050507] text-white antialiased">
-      {/* Top App Bar: Mobile compact + Safe Area + Desktop 3-Zone Bar */}
-      <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-black/95 pt-[env(safe-area-inset-top)] backdrop-blur-md">
-        <div className="mx-auto flex h-13 md:h-auto max-w-7xl items-center justify-between gap-3 px-4 md:px-6 md:py-3.5">
-          <a
-            href="#top"
-            onClick={(e) => {
-              e.preventDefault();
-              setActiveTab('session');
-            }}
-            className="text-base md:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
-          >
-            ALT<span className="text-pink-500">GYM</span>
-          </a>
+      {/* Top App Bar: GymUp-clean mobile header + 3-Zone Desktop Navigation */}
+      <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-[#050507]/95 pt-[env(safe-area-inset-top)] backdrop-blur-md">
+        <div className="mx-auto flex h-14 md:h-auto max-w-7xl items-center justify-between gap-3 px-4 md:px-6 md:py-3.5">
+          <div className="flex items-center gap-3 min-w-0">
+            <a
+              href="#top"
+              onClick={(e) => {
+                e.preventDefault();
+                setActiveTab('home');
+              }}
+              className="hidden md:inline-block text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+            >
+              ALT<span className="text-pink-500">GYM</span>
+            </a>
 
-          {/* Mobile Center Title */}
-          <span className="truncate text-sm font-semibold text-zinc-200 md:hidden">
-            {TAB_TITLES_RU[activeTab]}
-          </span>
+            {/* Mobile Top Header Title (mirrors GymUp top bar "Главный") */}
+            <h1 className="md:hidden truncate text-xl font-semibold tracking-tight text-white">
+              {TAB_TITLES_RU[activeTab]}
+            </h1>
+          </div>
 
-          {/* Desktop Navigation Tabs */}
+          {/* Desktop 4-Tab Navigation */}
           <nav
             aria-label="Разделы приложения"
-            className="hidden md:flex items-center gap-6 text-sm font-medium"
+            className="hidden md:flex items-center gap-7 text-sm font-medium"
           >
             <button
               type="button"
-              onClick={() => setActiveTab('session')}
+              onClick={() => setActiveTab('home')}
               className={`whitespace-nowrap shrink-0 transition-colors ${
-                activeTab === 'session'
+                activeTab === 'home'
                   ? 'text-white underline decoration-pink-500 decoration-2 underline-offset-8'
                   : 'text-zinc-400 hover:text-white'
               }`}
             >
-              Активная сессия
+              Главный
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('analytics')}
+              onClick={() => setActiveTab('diaries')}
               className={`whitespace-nowrap shrink-0 transition-colors ${
-                activeTab === 'analytics'
+                activeTab === 'diaries'
                   ? 'text-white underline decoration-pink-500 decoration-2 underline-offset-8'
                   : 'text-zinc-400 hover:text-white'
               }`}
             >
-              Аналитика и ЦНС
+              Дневники
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('recovery')}
+              onClick={() => setActiveTab('references')}
               className={`whitespace-nowrap shrink-0 transition-colors ${
-                activeTab === 'recovery'
+                activeTab === 'references'
                   ? 'text-white underline decoration-pink-500 decoration-2 underline-offset-8'
                   : 'text-zinc-400 hover:text-white'
               }`}
             >
-              СПА, сон и питание
+              Справочники
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('builder')}
+              onClick={() => setActiveTab('more')}
               className={`whitespace-nowrap shrink-0 transition-colors ${
-                activeTab === 'builder'
+                activeTab === 'more'
                   ? 'text-white underline decoration-pink-500 decoration-2 underline-offset-8'
                   : 'text-zinc-400 hover:text-white'
               }`}
             >
-              Конструктор и цепочки
+              Ещё
             </button>
           </nav>
 
+          {/* Right Action Controls: Search + PWA Install + Start/Reset */}
           <div className="flex items-center gap-2 shrink-0">
             <PWAInstallButton />
             <button
               type="button"
-              onClick={handleLaunchFromBuilder}
-              aria-label="Сбросить сессию"
-              className="flex h-9 md:h-auto items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 md:px-3.5 md:py-2 text-xs font-medium text-white transition-colors hover:border-pink-500/50 hover:bg-zinc-900 whitespace-nowrap shrink-0"
+              onClick={() => setIsSearchOpen(true)}
+              aria-label="Поиск упражнений и тренировок"
+              className="flex h-10 w-10 items-center justify-center rounded-xl text-white transition-colors hover:bg-zinc-900"
             >
-              <RotateCcw className="h-3.5 w-3.5 text-pink-400 md:hidden" />
-              <span className="hidden md:inline">Сбросить сессию</span>
-              <span className="md:hidden">Сброс</span>
+              <Search className="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDiaryPane('workout');
+                setActiveTab('diaries');
+              }}
+              className="hidden md:flex h-9 items-center gap-1.5 rounded-xl bg-pink-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-pink-500 whitespace-nowrap shrink-0"
+            >
+              <Play className="h-3.5 w-3.5" />
+              <span>Тренировка</span>
             </button>
           </div>
         </div>
@@ -1109,7 +1180,7 @@ export default function App() {
 
       <main
         id="top"
-        className="mx-auto flex w-full max-w-7xl flex-col gap-5 overflow-x-clip px-4 py-5 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:gap-6 md:px-6 md:py-8 md:pb-8"
+        className="mx-auto flex w-full max-w-7xl flex-col gap-5 overflow-x-clip px-4 py-4 pb-[calc(6rem+env(safe-area-inset-bottom))] md:gap-6 md:px-6 md:py-7 md:pb-10"
       >
         {statusNotice && (
           <div className="flex items-center gap-2 rounded-xl border border-pink-500/40 bg-pink-950/25 px-3.5 py-2 text-xs text-pink-200">
@@ -1118,11 +1189,11 @@ export default function App() {
           </div>
         )}
 
-        {/* Persistent Cross-Tab Live Timer HUD (inline at top on mobile, floating corner dock on desktop) */}
-        {activeTab !== 'session' && (isTimerRunning || timerState.elapsedSec > 0) && (
+        {/* Persistent Cross-Tab Live Timer HUD */}
+        {!isActiveWorkoutView && (isTimerRunning || timerState.elapsedSec > 0) && (
           <div
             data-testid="persistent-timer-hud"
-            className="flex items-center justify-between gap-3 rounded-xl border border-pink-500/45 bg-zinc-950 px-3.5 py-2 shadow-lg md:fixed md:bottom-5 md:right-5 md:z-40 md:min-w-[300px]"
+            className="flex items-center justify-between gap-3 rounded-xl border border-pink-500/45 bg-zinc-950 px-3.5 py-2 shadow-lg md:fixed md:bottom-5 md:left-5 md:z-40 md:min-w-[300px]"
           >
             <div className="flex min-w-0 items-center gap-2.5">
               <button
@@ -1154,7 +1225,10 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setActiveTab('session')}
+                onClick={() => {
+                  setDiaryPane('workout');
+                  setActiveTab('diaries');
+                }}
                 className="h-8 rounded-lg bg-zinc-800 px-2.5 text-xs font-medium text-white hover:bg-zinc-700"
               >
                 К сессии
@@ -1163,25 +1237,565 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'builder' ? (
-          <Suspense
-            fallback={
-              <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-6 text-sm text-zinc-400">
-                Загрузка конструктора программы...
+        {/* TAB 1: HOME (ГЛАВНЫЙ) */}
+        {activeTab === 'home' && (
+          <HomeDashboard
+            history={workoutHistory}
+            activeSets={allWorkoutSets}
+            activeExerciseCount={programItems.length}
+            cnsReport={cnsReport}
+            onStartWorkout={() => {
+              setDiaryPane('workout');
+              setActiveTab('diaries');
+            }}
+            onOpenAnalytics={() => setActiveTab('more')}
+            onOpenHistory={() => {
+              setDiaryPane('history');
+              setActiveTab('diaries');
+            }}
+          />
+        )}
+
+        {/* TAB 2: DIARIES (ДНЕВНИКИ: ТРЕНИРОВКА / СПА, СОН И ПИТАНИЕ / ИСТОРИЯ) */}
+        {activeTab === 'diaries' && (
+          <div className="flex flex-col gap-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div
+                role="tablist"
+                aria-label="Дневники"
+                className="inline-flex rounded-xl border border-zinc-800 bg-zinc-950 p-1 text-xs font-medium"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={diaryPane === 'workout'}
+                  onClick={() => setDiaryPane('workout')}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-2 transition-colors ${
+                    diaryPane === 'workout'
+                      ? 'bg-pink-600 text-white'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  <Dumbbell className="h-3.5 w-3.5" />
+                  <span>Тренировка</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={diaryPane === 'recovery'}
+                  onClick={() => setDiaryPane('recovery')}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-2 transition-colors ${
+                    diaryPane === 'recovery'
+                      ? 'bg-pink-600 text-white'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  <Waves className="h-3.5 w-3.5" />
+                  <span>СПА, сон и питание</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={diaryPane === 'history'}
+                  onClick={() => setDiaryPane('history')}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-2 transition-colors ${
+                    diaryPane === 'history'
+                      ? 'bg-pink-600 text-white'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  <CalendarDays className="h-3.5 w-3.5" />
+                  <span>История ({workoutHistory.length})</span>
+                </button>
               </div>
-            }
-          >
-            <ProgramChainBuilder
-              exercisesCatalog={SEED_EXERCISES}
-              programItems={programItems}
-              generatedChain={timerChain}
-              onUpdateItem={handleUpdateProgramItem}
-              onAddExercise={handleAddProgramExercise}
-              onRemoveItem={handleRemoveProgramExercise}
-              onStartSession={handleLaunchFromBuilder}
-            />
-          </Suspense>
-        ) : activeTab === 'analytics' ? (
+
+              {diaryPane === 'workout' && (
+                <button
+                  type="button"
+                  onClick={handleLaunchFromBuilder}
+                  className="flex h-9 items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-zinc-200 hover:border-pink-500/50"
+                >
+                  <RotateCcw className="h-3.5 w-3.5 text-pink-400" />
+                  <span>Сбросить сессию</span>
+                </button>
+              )}
+            </div>
+
+            {diaryPane === 'recovery' ? (
+              <Suspense
+                fallback={
+                  <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-6 text-sm text-zinc-400">
+                    Загрузка модуля СПА, сна и питания...
+                  </div>
+                }
+              >
+                <RecoveryAndNutritionPanel
+                  activities={extraActivities}
+                  sleepLogs={sleepLogs}
+                  meals={meals}
+                  adaptationProfile={adaptationProfile}
+                  cnsReport={cnsReport}
+                  spaTemplates={spaTemplates}
+                  adaptiveNutrition={adaptiveNutrition}
+                  bodyweightKg={bodyweightKg}
+                  gatewayProfileId={gatewayProfileId}
+                  autoFailover={autoFailover}
+                  onChangeBodyweightKg={setBodyweightKg}
+                  onApplySpaTemplate={handleApplySpaTemplate}
+                  onSaveCurrentAsTemplate={handleSaveCurrentAsTemplate}
+                  onRemoveSpaTemplate={(id) =>
+                    setSpaTemplates((prev) => prev.filter((t) => t.id !== id))
+                  }
+                  onAddActivity={(act) => setExtraActivities((prev) => [act, ...prev])}
+                  onRemoveActivity={(id) =>
+                    setExtraActivities((prev) => prev.filter((a) => a.id !== id))
+                  }
+                  onAddSleep={(s) => setSleepLogs((prev) => [s, ...prev])}
+                  onRemoveSleep={(id) => setSleepLogs((prev) => prev.filter((s) => s.id !== id))}
+                  onUpdateProfile={(patch) =>
+                    setAdaptationProfile((prev) => ({ ...prev, ...patch }))
+                  }
+                  onAddMeal={(meal) => setMeals((prev) => [meal, ...prev])}
+                  onRemoveMeal={(id) => setMeals((prev) => prev.filter((m) => m.id !== id))}
+                />
+              </Suspense>
+            ) : diaryPane === 'history' ? (
+              <section
+                aria-label="Дневник выполненных тренировок"
+                className="flex flex-col gap-3 rounded-2xl border border-zinc-800 bg-[#141418] p-4 sm:p-5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+                  <div>
+                    <h2 className="text-base font-semibold text-white">
+                      Журнал тренировок ({workoutHistory.length})
+                    </h2>
+                    <p className="text-xs text-zinc-400">
+                      Все завершённые тренировки отображаются в календаре и графиках на Главном экране
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleFinishWorkoutToHistory}
+                    disabled={sessionTotals.completedSets === 0}
+                    className="flex h-9 items-center gap-1.5 rounded-xl bg-pink-600 px-3 text-xs font-semibold text-white hover:bg-pink-500 disabled:opacity-40"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <span>Сохранить текущую</span>
+                  </button>
+                </div>
+
+                <div className="grid gap-3 md:grid-cols-2">
+                  {workoutHistory.map((entry) => {
+                    const d = new Date(entry.finishedAt);
+                    const dateStr = d.toLocaleDateString('ru-RU', {
+                      day: '2-digit',
+                      month: '2-digit',
+                      year: 'numeric',
+                    });
+                    return (
+                      <article
+                        key={entry.id}
+                        className="flex flex-col gap-2 rounded-xl border border-zinc-800 bg-black/75 p-3.5 text-xs"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <p className="font-semibold text-white">{entry.title}</p>
+                            <p className="font-mono-num mt-0.5 text-zinc-400">
+                              {dateStr} · {Math.round(entry.durationSec / 60)} мин
+                            </p>
+                          </div>
+                          <span className="font-mono-num rounded-lg border border-pink-500/40 bg-pink-950/30 px-2 py-0.5 text-pink-300">
+                            {entry.qualityScore}/100
+                          </span>
+                        </div>
+                        <div className="font-mono-num flex flex-wrap gap-3 border-t border-zinc-800/80 pt-2 text-zinc-300">
+                          <span>{entry.completedSets} подх.</span>
+                          <span>{entry.totalTonnageKg.toLocaleString('ru-RU')} кг</span>
+                          <span>ЦНС {entry.cnsOverloadPct}%</span>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </section>
+            ) : (
+              /* Active Workout Session */
+              <div className="grid gap-5 lg:grid-cols-12 lg:gap-6">
+                {/* Mobile Live Timer & Tool Switcher */}
+                <div className="flex min-w-0 flex-col gap-3 lg:hidden">
+                  <div className="flex items-center justify-between gap-2 rounded-2xl border border-zinc-800 bg-zinc-950 px-3 py-2.5">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setIsTimerRunning((r) => !r)}
+                        aria-label={isTimerRunning ? 'Пауза таймера' : 'Запустить таймер'}
+                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-pink-600 text-white active:scale-95"
+                      >
+                        {isTimerRunning ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+                      </button>
+                      <div className="min-w-0">
+                        <div className="font-mono-num text-xl font-bold leading-none text-white">
+                          {formatSeconds(timerState.remainingSec)}
+                        </div>
+                        <p className="mt-1 truncate text-[11px] text-zinc-400">
+                          Качество <strong className="text-pink-400">{intensityReport.qualityScore}</strong> · ЦНС{' '}
+                          <strong className="text-white">{cnsReport.cnsOverloadPct}%</strong>
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTimerState((prev) => applyLiveRestAdjustment(prev, 15, 'EXTEND_15'))
+                        }
+                        className="font-mono-num h-10 rounded-xl border border-zinc-800 bg-black px-2.5 text-xs font-medium text-white active:scale-95"
+                      >
+                        +15с
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTimerState((prev) =>
+                            applyLiveRestAdjustment(prev, 15, 'INTRA_PAUSE_15'),
+                          )
+                        }
+                        className="font-mono-num h-10 rounded-xl border border-pink-500/40 bg-pink-500/15 px-2.5 text-xs font-medium text-pink-300 active:scale-95"
+                      >
+                        Пауза
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Mobile Session Sub-Pane Segmented Switcher */}
+                  <div className="grid grid-cols-3 gap-1 rounded-2xl border border-zinc-800 bg-zinc-950 p-1 text-[11px] font-medium sm:text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setMobilePane('sets')}
+                      className={`h-10 truncate rounded-xl px-1.5 transition-colors ${
+                        mobilePane === 'sets' ? 'bg-pink-600 text-white' : 'text-zinc-400'
+                      }`}
+                    >
+                      Подходы ({currentSets.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMobilePane('stack')}
+                      className={`h-10 truncate rounded-xl px-1.5 transition-colors ${
+                        mobilePane === 'stack' ? 'bg-pink-600 text-white' : 'text-zinc-400'
+                      }`}
+                    >
+                      3D-стек · {activeStackWeightKg}кг
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMobilePane('ai')}
+                      className={`h-10 truncate rounded-xl px-1.5 transition-colors ${
+                        mobilePane === 'ai' ? 'bg-pink-600 text-white' : 'text-zinc-400'
+                      }`}
+                    >
+                      AI-голос
+                    </button>
+                  </div>
+                </div>
+
+                {/* Main Workout Execution Column */}
+                <section
+                  className={`${
+                    mobilePane === 'sets' ? 'flex' : 'hidden'
+                  } min-w-0 lg:flex flex-col gap-4 lg:gap-5 lg:col-span-7`}
+                >
+                  <div className="flex flex-wrap items-end justify-between gap-4 border-b border-zinc-800/80 pb-3.5">
+                    <div>
+                      <h2 className="text-lg sm:text-xl font-semibold text-white">
+                        Активная тренировка · Вариативные подходы
+                      </h2>
+                      <p className="mt-1 text-xs sm:text-sm text-zinc-400">
+                        Качество:{' '}
+                        <span className="font-mono-num text-pink-400">
+                          {intensityReport.qualityScore}/100
+                        </span>{' '}
+                        · ЦНС:{' '}
+                        <span className="font-mono-num text-white">
+                          {cnsReport.cnsOverloadPct}%
+                        </span>{' '}
+                        · Подходов:{' '}
+                        <span className="font-mono-num text-white">
+                          {sessionTotals.completedSets}
+                        </span>{' '}
+                        · Тоннаж:{' '}
+                        <span className="font-mono-num text-zinc-200">
+                          {sessionTotals.totalTonnageKg} кг
+                        </span>
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleFinishWorkoutToHistory}
+                      disabled={sessionTotals.completedSets === 0}
+                      className="flex h-10 items-center gap-1.5 rounded-xl border border-pink-500/40 bg-pink-600/15 px-3.5 text-xs font-semibold text-pink-200 hover:bg-pink-600/25 disabled:opacity-40 whitespace-nowrap shrink-0"
+                    >
+                      <CheckCircle2 className="h-4 w-4" />
+                      <span>Завершить в историю</span>
+                    </button>
+                  </div>
+
+                  {/* Exercise Switcher Tabs */}
+                  <div
+                    role="tablist"
+                    aria-label="Упражнения тренировки"
+                    className="flex gap-1.5 overflow-x-auto rounded-2xl border border-zinc-800 bg-zinc-950/90 p-1.5"
+                  >
+                    {programItems.map((item, idx) => {
+                      const sets = setsByExercise[item.programExercise.id] ?? [];
+                      const doneCount = sets.filter((s) => s.isDone).length;
+                      const isActive = idx === selectedExerciseIdx;
+                      return (
+                        <button
+                          key={item.programExercise.id}
+                          role="tab"
+                          aria-selected={isActive}
+                          type="button"
+                          onClick={() => setSelectedExerciseIdx(idx)}
+                          className={`flex min-h-[44px] items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                            isActive
+                              ? 'bg-pink-600 text-white'
+                              : 'text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {item.programExercise.label && (
+                            <span
+                              className={`font-mono-num ${
+                                isActive ? 'text-white/90' : 'text-pink-400'
+                              }`}
+                            >
+                              {item.programExercise.label}
+                            </span>
+                          )}
+                          <span>{item.exercise.nameRu}</span>
+                          <span
+                            className={`font-mono-num ${
+                              isActive ? 'text-white/80' : 'text-zinc-500'
+                            }`}
+                          >
+                            {doneCount}/{sets.length}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Active Exercise Sets */}
+                  {currentItem ? (
+                    <div className="flex flex-col gap-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-base font-semibold text-white">
+                          {currentItem.exercise.nameRu}
+                        </h3>
+                        <div className="flex items-center gap-1.5">
+                          {activeTargetSet && smartSuggestion && (
+                            <button
+                              type="button"
+                              onClick={() => handleApplySmartSuggestion(activeTargetSet)}
+                              className="flex h-11 items-center gap-1.5 rounded-xl border border-pink-500/35 bg-pink-950/25 px-3 text-xs font-medium text-pink-200 hover:bg-pink-950/45 whitespace-nowrap shrink-0"
+                            >
+                              <Sparkles className="h-3.5 w-3.5 text-pink-400" />
+                              <span>Автоплан</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleAddEmptySet}
+                            className="flex h-11 items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-white hover:border-pink-500/45 hover:bg-zinc-900 whitespace-nowrap shrink-0"
+                          >
+                            <Plus className="h-4 w-4 text-pink-400" />
+                            <span>Добавить подход</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {currentSets.map((setItem, sIdx) => (
+                        <SetExecutionRow
+                          key={setItem.id}
+                          setItem={setItem}
+                          index={sIdx}
+                          isActiveSet={setItem.id === activeTargetSet?.id}
+                          weightStepKg={currentItem.exercise.defaultWeightStepKg}
+                          autofillSuggestion={
+                            setItem.id === activeTargetSet?.id ? smartSuggestion : null
+                          }
+                          onApplyAutofill={() => handleApplySmartSuggestion(setItem)}
+                          onUpdate={(patch) =>
+                            updateSet(currentItem.programExercise.id, setItem.id, patch)
+                          }
+                          onConfirm={() =>
+                            handleConfirmSet(currentItem.programExercise.id, setItem)
+                          }
+                          onDuplicate={() =>
+                            handleDuplicateSet(currentItem.programExercise.id, setItem)
+                          }
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="rounded-2xl border border-zinc-800 p-6 text-sm text-zinc-400">
+                      В дне пока нет упражнений. Перейдите в «Справочники» → «Конструктор», чтобы добавить их.
+                    </p>
+                  )}
+                </section>
+
+                {/* Right Column: Calibrated 3D Equipment + Timer Chain + AI Walkie-Talkie */}
+                <aside
+                  className={`${
+                    mobilePane === 'sets' ? 'hidden' : 'flex'
+                  } min-w-0 lg:flex flex-col gap-5 lg:col-span-5`}
+                >
+                  <div className={mobilePane === 'stack' ? 'block' : 'hidden lg:block'}>
+                    <Suspense
+                      fallback={
+                        <div className="flex h-64 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-950 text-xs text-zinc-400">
+                          Инициализация 3D-тренажёра...
+                        </div>
+                      }
+                    >
+                      <WeightStack3D
+                        weightKg={activeStackWeightKg}
+                        exerciseName={currentItem?.exercise.nameRu ?? 'Блочный стек'}
+                        weightStepKg={currentItem?.exercise.defaultWeightStepKg ?? 5}
+                        defaultApparatusMode={inferApparatusMode(currentItem?.exercise.equipment)}
+                        liftTrigger={stackLiftTrigger}
+                        isMuted={isAudioMuted}
+                        onToggleMute={() => setIsAudioMuted((m) => !m)}
+                        onAdjustWeight={handleAdjustStackWeight}
+                      />
+                    </Suspense>
+                  </div>
+
+                  <div className={mobilePane === 'stack' ? 'block' : 'hidden lg:block'}>
+                    <TimerChainRunner
+                      steps={timerChain}
+                      activeStepIndex={activeStepIndex}
+                      timerState={timerState}
+                      isRunning={isTimerRunning}
+                      onToggleRun={() => setIsTimerRunning((r) => !r)}
+                      onSkipStep={() => jumpToChainStep(activeStepIndex + 1, isTimerRunning)}
+                      onResetStep={() => jumpToChainStep(activeStepIndex, false)}
+                      onSelectStep={(idx) => jumpToChainStep(idx, false)}
+                      onAdjustRest={(delta, kind: RestAdjustmentKind) => {
+                        setTimerState((prev) => applyLiveRestAdjustment(prev, delta, kind));
+                      }}
+                    />
+                  </div>
+
+                  <div className={mobilePane === 'ai' ? 'block' : 'hidden lg:block'}>
+                    <AiAssistantPanel
+                      activeExerciseName={currentItem?.exercise.nameRu ?? 'Упражнение'}
+                      currentWeightKg={activeStackWeightKg}
+                      gatewayProfileId={gatewayProfileId}
+                      autoFailover={autoFailover}
+                      isMuted={isAudioMuted}
+                      onChangeGateway={setGatewayProfileId}
+                      onToggleFailover={setAutoFailover}
+                      onExecuteCommand={handleExecuteVoiceCommand}
+                      onApplyMovementForm={handleApplyMovementForm}
+                    />
+                  </div>
+                </aside>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 3: REFERENCES (СПРАВОЧНИКИ: КАТАЛОГ / КОНСТРУКТОР / КАЛЬКУЛЯТОРЫ) */}
+        {activeTab === 'references' && (
+          <div className="flex flex-col gap-5">
+            <div
+              role="tablist"
+              aria-label="Справочники и инструменты"
+              className="inline-flex self-start rounded-xl border border-zinc-800 bg-zinc-950 p-1 text-xs font-medium"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={refPane === 'catalog'}
+                onClick={() => setRefPane('catalog')}
+                className={`rounded-lg px-3 py-2 transition-colors ${
+                  refPane === 'catalog'
+                    ? 'bg-pink-600 text-white'
+                    : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                Упражнения
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={refPane === 'builder'}
+                onClick={() => setRefPane('builder')}
+                className={`rounded-lg px-3 py-2 transition-colors ${
+                  refPane === 'builder'
+                    ? 'bg-pink-600 text-white'
+                    : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                Конструктор и цепочки
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={refPane === 'calculators'}
+                onClick={() => setRefPane('calculators')}
+                className={`rounded-lg px-3 py-2 transition-colors ${
+                  refPane === 'calculators'
+                    ? 'bg-pink-600 text-white'
+                    : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                Калькуляторы 1ПМ
+              </button>
+            </div>
+
+            {refPane === 'builder' ? (
+              <Suspense
+                fallback={
+                  <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-6 text-sm text-zinc-400">
+                    Загрузка конструктора программы...
+                  </div>
+                }
+              >
+                <ProgramChainBuilder
+                  exercisesCatalog={SEED_EXERCISES}
+                  programItems={programItems}
+                  generatedChain={timerChain}
+                  onUpdateItem={handleUpdateProgramItem}
+                  onAddExercise={handleAddProgramExercise}
+                  onRemoveItem={handleRemoveProgramExercise}
+                  onStartSession={handleLaunchFromBuilder}
+                />
+              </Suspense>
+            ) : (
+              <Suspense
+                fallback={
+                  <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-6 text-sm text-zinc-400">
+                    Загрузка справочника...
+                  </div>
+                }
+              >
+                <ExerciseDirectoryPanel
+                  key={refPane}
+                  initialSection={refPane === 'calculators' ? 'calculators' : 'catalog'}
+                  addedExerciseIds={addedExerciseIds}
+                  onAddExerciseToWorkout={handleAddProgramExercise}
+                />
+              </Suspense>
+            )}
+          </div>
+        )}
+
+        {/* TAB 4: MORE (ЕЩЁ: ПОДРОБНАЯ АНАЛИТИКА, ЦНС, БЭКАПЫ, ИСТОРИЯ) */}
+        {activeTab === 'more' && (
           <Suspense
             fallback={
               <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-6 text-sm text-zinc-400">
@@ -1207,387 +1821,226 @@ export default function App() {
               onImportBackup={handleImportBackup}
             />
           </Suspense>
-        ) : activeTab === 'recovery' ? (
-          <Suspense
-            fallback={
-              <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-6 text-sm text-zinc-400">
-                Загрузка модуля СПА, сна и питания...
-              </div>
-            }
-          >
-            <RecoveryAndNutritionPanel
-              activities={extraActivities}
-              sleepLogs={sleepLogs}
-              meals={meals}
-              adaptationProfile={adaptationProfile}
-              cnsReport={cnsReport}
-              spaTemplates={spaTemplates}
-              adaptiveNutrition={adaptiveNutrition}
-              bodyweightKg={bodyweightKg}
-              gatewayProfileId={gatewayProfileId}
-              autoFailover={autoFailover}
-              onChangeBodyweightKg={setBodyweightKg}
-              onApplySpaTemplate={handleApplySpaTemplate}
-              onSaveCurrentAsTemplate={handleSaveCurrentAsTemplate}
-              onRemoveSpaTemplate={(id) =>
-                setSpaTemplates((prev) => prev.filter((t) => t.id !== id))
-              }
-              onAddActivity={(act) => setExtraActivities((prev) => [act, ...prev])}
-              onRemoveActivity={(id) =>
-                setExtraActivities((prev) => prev.filter((a) => a.id !== id))
-              }
-              onAddSleep={(s) => setSleepLogs((prev) => [s, ...prev])}
-              onRemoveSleep={(id) => setSleepLogs((prev) => prev.filter((s) => s.id !== id))}
-              onUpdateProfile={(patch) =>
-                setAdaptationProfile((prev) => ({ ...prev, ...patch }))
-              }
-              onAddMeal={(meal) => setMeals((prev) => [meal, ...prev])}
-              onRemoveMeal={(id) => setMeals((prev) => prev.filter((m) => m.id !== id))}
-            />
-          </Suspense>
-        ) : (
-          <div className="grid gap-5 lg:grid-cols-12 lg:gap-6">
-            {/* Mobile Live Timer & Tool Switcher */}
-            <div className="flex min-w-0 flex-col gap-3 lg:hidden">
-              <div className="flex items-center justify-between gap-2 rounded-2xl border border-zinc-800 bg-zinc-950 px-3 py-2.5">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setIsTimerRunning((r) => !r)}
-                    aria-label={isTimerRunning ? 'Пауза таймера' : 'Запустить таймер'}
-                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-pink-600 text-white active:scale-95"
-                  >
-                    {isTimerRunning ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-                  </button>
-                  <div className="min-w-0">
-                    <div className="font-mono-num text-xl font-bold leading-none text-white">
-                      {formatSeconds(timerState.remainingSec)}
-                    </div>
-                    <p className="mt-1 truncate text-[11px] text-zinc-400">
-                      Качество <strong className="text-pink-400">{intensityReport.qualityScore}</strong> · ЦНС{' '}
-                      <strong className="text-white">{cnsReport.cnsOverloadPct}%</strong>
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setTimerState((prev) => applyLiveRestAdjustment(prev, 15, 'EXTEND_15'))
-                    }
-                    className="font-mono-num h-10 rounded-xl border border-zinc-800 bg-black px-2.5 text-xs font-medium text-white active:scale-95"
-                  >
-                    +15с
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setTimerState((prev) =>
-                        applyLiveRestAdjustment(prev, 15, 'INTRA_PAUSE_15'),
-                      )
-                    }
-                    className="font-mono-num h-10 rounded-xl border border-pink-500/40 bg-pink-500/15 px-2.5 text-xs font-medium text-pink-300 active:scale-95"
-                  >
-                    Пауза
-                  </button>
-                </div>
-              </div>
-
-              {/* Mobile Session Sub-Pane Segmented Switcher */}
-              <div className="grid grid-cols-3 gap-1 rounded-2xl border border-zinc-800 bg-zinc-950 p-1 text-[11px] font-medium sm:text-xs">
-                <button
-                  type="button"
-                  onClick={() => setMobilePane('sets')}
-                  className={`h-10 truncate rounded-xl px-1.5 transition-colors ${
-                    mobilePane === 'sets' ? 'bg-pink-600 text-white' : 'text-zinc-400'
-                  }`}
-                >
-                  Подходы ({currentSets.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMobilePane('stack')}
-                  className={`h-10 truncate rounded-xl px-1.5 transition-colors ${
-                    mobilePane === 'stack' ? 'bg-pink-600 text-white' : 'text-zinc-400'
-                  }`}
-                >
-                  3D-стек · {activeStackWeightKg}кг
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMobilePane('ai')}
-                  className={`h-10 truncate rounded-xl px-1.5 transition-colors ${
-                    mobilePane === 'ai' ? 'bg-pink-600 text-white' : 'text-zinc-400'
-                  }`}
-                >
-                  AI-голос
-                </button>
-              </div>
-            </div>
-
-            {/* Main Workout Execution Column */}
-            <section
-              className={`${
-                mobilePane === 'sets' ? 'flex' : 'hidden'
-              } min-w-0 lg:flex flex-col gap-4 lg:gap-5 lg:col-span-7`}
-            >
-              <div className="hidden lg:flex flex-wrap items-end justify-between gap-4 border-b border-zinc-800/80 pb-4">
-                <div>
-                  <h1 className="text-xl font-semibold text-white">
-                    Активная тренировка · Вариативные подходы
-                  </h1>
-                  <p className="mt-1 text-sm text-zinc-400">
-                    Качество:{' '}
-                    <span className="font-mono-num text-pink-400">
-                      {intensityReport.qualityScore}/100
-                    </span>{' '}
-                    · ЦНС:{' '}
-                    <span className="font-mono-num text-white">
-                      {cnsReport.cnsOverloadPct}%
-                    </span>{' '}
-                    · Подходов:{' '}
-                    <span className="font-mono-num text-white">
-                      {sessionTotals.completedSets}
-                    </span>{' '}
-                    · Тоннаж:{' '}
-                    <span className="font-mono-num text-zinc-200">
-                      {sessionTotals.totalTonnageKg} кг
-                    </span>
-                    {sessionTotals.totalStaticKgSec > 0 && (
-                      <>
-                        {' '}
-                        · Статика:{' '}
-                        <span className="font-mono-num text-pink-300">
-                          {sessionTotals.totalStaticKgSec} кг·с
-                        </span>
-                      </>
-                    )}
-                  </p>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleFinishWorkoutToHistory}
-                  disabled={sessionTotals.completedSets === 0}
-                  className="flex h-10 items-center gap-1.5 rounded-xl border border-pink-500/40 bg-pink-600/15 px-3.5 text-xs font-semibold text-pink-200 hover:bg-pink-600/25 disabled:opacity-40 whitespace-nowrap shrink-0"
-                >
-                  <CheckCircle2 className="h-4 w-4" />
-                  <span>Завершить в историю</span>
-                </button>
-              </div>
-
-              {/* Exercise Switcher Tabs */}
-              <div
-                role="tablist"
-                aria-label="Упражнения тренировки"
-                className="flex gap-1.5 overflow-x-auto rounded-2xl border border-zinc-800 bg-zinc-950/90 p-1.5"
-              >
-                {programItems.map((item, idx) => {
-                  const sets = setsByExercise[item.programExercise.id] ?? [];
-                  const doneCount = sets.filter((s) => s.isDone).length;
-                  const isActive = idx === selectedExerciseIdx;
-                  return (
-                    <button
-                      key={item.programExercise.id}
-                      role="tab"
-                      aria-selected={isActive}
-                      type="button"
-                      onClick={() => setSelectedExerciseIdx(idx)}
-                      className={`flex min-h-[44px] items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                        isActive
-                          ? 'bg-pink-600 text-white'
-                          : 'text-zinc-400 hover:text-white'
-                      }`}
-                    >
-                      {item.programExercise.label && (
-                        <span
-                          className={`font-mono-num ${
-                            isActive ? 'text-white/90' : 'text-pink-400'
-                          }`}
-                        >
-                          {item.programExercise.label}
-                        </span>
-                      )}
-                      <span>{item.exercise.nameRu}</span>
-                      <span
-                        className={`font-mono-num ${
-                          isActive ? 'text-white/80' : 'text-zinc-500'
-                        }`}
-                      >
-                        {doneCount}/{sets.length}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Active Exercise Sets */}
-              {currentItem ? (
-                <div className="flex flex-col gap-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h2 className="text-base font-semibold text-white">
-                      {currentItem.exercise.nameRu}
-                    </h2>
-                    <div className="flex items-center gap-1.5">
-                      {activeTargetSet && smartSuggestion && (
-                        <button
-                          type="button"
-                          onClick={() => handleApplySmartSuggestion(activeTargetSet)}
-                          className="flex h-11 items-center gap-1.5 rounded-xl border border-pink-500/35 bg-pink-950/25 px-3 text-xs font-medium text-pink-200 hover:bg-pink-950/45 whitespace-nowrap shrink-0"
-                        >
-                          <Sparkles className="h-3.5 w-3.5 text-pink-400" />
-                          <span>Автоплан</span>
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={handleAddEmptySet}
-                        className="flex h-11 items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-white hover:border-pink-500/45 hover:bg-zinc-900 whitespace-nowrap shrink-0"
-                      >
-                        <Plus className="h-4 w-4 text-pink-400" />
-                        <span>Добавить подход</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {currentSets.map((setItem, sIdx) => (
-                    <SetExecutionRow
-                      key={setItem.id}
-                      setItem={setItem}
-                      index={sIdx}
-                      isActiveSet={setItem.id === activeTargetSet?.id}
-                      weightStepKg={currentItem.exercise.defaultWeightStepKg}
-                      autofillSuggestion={
-                        setItem.id === activeTargetSet?.id ? smartSuggestion : null
-                      }
-                      onApplyAutofill={() => handleApplySmartSuggestion(setItem)}
-                      onUpdate={(patch) =>
-                        updateSet(currentItem.programExercise.id, setItem.id, patch)
-                      }
-                      onConfirm={() =>
-                        handleConfirmSet(currentItem.programExercise.id, setItem)
-                      }
-                      onDuplicate={() =>
-                        handleDuplicateSet(currentItem.programExercise.id, setItem)
-                      }
-                    />
-                  ))}
-                </div>
-              ) : (
-                <p className="rounded-2xl border border-zinc-800 p-6 text-sm text-zinc-400">
-                  В дне пока нет упражнений. Перейдите в «Конструктор», чтобы добавить их.
-                </p>
-              )}
-            </section>
-
-            {/* Right Column: Calibrated 3D Equipment + Timer Chain + AI Walkie-Talkie & Tracker */}
-            <aside
-              className={`${
-                mobilePane === 'sets' ? 'hidden' : 'flex'
-              } min-w-0 lg:flex flex-col gap-5 lg:col-span-5`}
-            >
-              <div className={mobilePane === 'stack' ? 'block' : 'hidden lg:block'}>
-                <Suspense
-                  fallback={
-                    <div className="flex h-64 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-950 text-xs text-zinc-400">
-                      Инициализация 3D-тренажёра...
-                    </div>
-                  }
-                >
-                  <WeightStack3D
-                    weightKg={activeStackWeightKg}
-                    exerciseName={currentItem?.exercise.nameRu ?? 'Блочный стек'}
-                    weightStepKg={currentItem?.exercise.defaultWeightStepKg ?? 5}
-                    defaultApparatusMode={inferApparatusMode(currentItem?.exercise.equipment)}
-                    liftTrigger={stackLiftTrigger}
-                    isMuted={isAudioMuted}
-                    onToggleMute={() => setIsAudioMuted((m) => !m)}
-                    onAdjustWeight={handleAdjustStackWeight}
-                  />
-                </Suspense>
-              </div>
-
-              <div className={mobilePane === 'stack' ? 'block' : 'hidden lg:block'}>
-                <TimerChainRunner
-                  steps={timerChain}
-                  activeStepIndex={activeStepIndex}
-                  timerState={timerState}
-                  isRunning={isTimerRunning}
-                  onToggleRun={() => setIsTimerRunning((r) => !r)}
-                  onSkipStep={() => jumpToChainStep(activeStepIndex + 1, isTimerRunning)}
-                  onResetStep={() => jumpToChainStep(activeStepIndex, false)}
-                  onSelectStep={(idx) => jumpToChainStep(idx, false)}
-                  onAdjustRest={(delta, kind: RestAdjustmentKind) => {
-                    setTimerState((prev) => applyLiveRestAdjustment(prev, delta, kind));
-                  }}
-                />
-              </div>
-
-              <div className={mobilePane === 'ai' ? 'block' : 'hidden lg:block'}>
-                <AiAssistantPanel
-                  activeExerciseName={currentItem?.exercise.nameRu ?? 'Упражнение'}
-                  currentWeightKg={activeStackWeightKg}
-                  gatewayProfileId={gatewayProfileId}
-                  autoFailover={autoFailover}
-                  isMuted={isAudioMuted}
-                  onChangeGateway={setGatewayProfileId}
-                  onToggleFailover={setAutoFailover}
-                  onExecuteCommand={handleExecuteVoiceCommand}
-                  onApplyMovementForm={handleApplyMovementForm}
-                />
-              </div>
-            </aside>
-          </div>
         )}
       </main>
 
+      {/* Quick Search Modal triggered by Top-Right Search Icon */}
+      {isSearchOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Поиск упражнений и тренировок"
+          className="fixed inset-0 z-50 flex items-start justify-center bg-black/80 p-4 pt-16 backdrop-blur-sm"
+          onClick={() => setIsSearchOpen(false)}
+        >
+          <div
+            className="flex w-full max-w-lg flex-col gap-3 rounded-2xl border border-zinc-800 bg-[#141418] p-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
+                <input
+                  type="search"
+                  autoFocus
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Поиск упражнения или тренировки..."
+                  aria-label="Поисковый запрос"
+                  className="h-11 w-full rounded-xl border border-zinc-700 bg-black pl-9 pr-3 text-sm text-white placeholder:text-zinc-500 focus:border-pink-500 focus:outline-none"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsSearchOpen(false)}
+                aria-label="Закрыть поиск"
+                className="flex h-11 w-11 items-center justify-center rounded-xl border border-zinc-800 bg-black text-zinc-300 hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex max-h-80 flex-col gap-2 overflow-y-auto pr-1">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                Упражнения
+              </p>
+              {searchResults.exercises.map((ex) => (
+                <div
+                  key={ex.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-zinc-800/80 bg-black/70 px-3 py-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate font-semibold text-white">{ex.nameRu}</p>
+                    <p className="truncate text-zinc-500">{ex.nameEn}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleAddProgramExercise(ex.id);
+                      setIsSearchOpen(false);
+                      setDiaryPane('workout');
+                      setActiveTab('diaries');
+                    }}
+                    className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-pink-600 px-2.5 font-semibold text-white hover:bg-pink-500"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>В день</span>
+                  </button>
+                </div>
+              ))}
+
+              {searchResults.sessions.length > 0 && (
+                <>
+                  <p className="mt-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                    Прошлые тренировки
+                  </p>
+                  {searchResults.sessions.map((h) => (
+                    <button
+                      key={h.id}
+                      type="button"
+                      onClick={() => {
+                        setIsSearchOpen(false);
+                        setDiaryPane('history');
+                        setActiveTab('diaries');
+                      }}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-zinc-800/80 bg-black/70 px-3 py-2 text-left text-xs hover:border-pink-500/50"
+                    >
+                      <span className="truncate font-medium text-zinc-200">{h.title}</span>
+                      <span className="font-mono-num shrink-0 text-pink-400">
+                        {h.totalTonnageKg} кг
+                      </span>
+                    </button>
+                  ))}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pink + Floating Action Button (Home Screen Quick Actions) */}
+      {activeTab === 'home' && (
+        <div className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] right-4 z-40 flex flex-col items-end gap-2.5 md:bottom-7 md:right-7">
+          {isQuickMenuOpen && (
+            <div
+              role="menu"
+              aria-label="Быстрые действия"
+              className="flex flex-col gap-1.5 rounded-2xl border border-zinc-800 bg-[#141418] p-2 shadow-2xl"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setIsQuickMenuOpen(false);
+                  setDiaryPane('workout');
+                  setActiveTab('diaries');
+                }}
+                className="flex h-10 items-center gap-2 rounded-xl bg-pink-600 px-3.5 text-xs font-semibold text-white hover:bg-pink-500 whitespace-nowrap"
+              >
+                <Dumbbell className="h-4 w-4" />
+                <span>Начать тренировку</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setIsQuickMenuOpen(false);
+                  setDiaryPane('recovery');
+                  setActiveTab('diaries');
+                }}
+                className="flex h-10 items-center gap-2 rounded-xl border border-zinc-800 bg-black px-3.5 text-xs font-medium text-white hover:border-pink-500/50 whitespace-nowrap"
+              >
+                <Waves className="h-4 w-4 text-pink-400" />
+                <span>СПА, сон и питание</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setIsQuickMenuOpen(false);
+                  setRefPane('builder');
+                  setActiveTab('references');
+                }}
+                className="flex h-10 items-center gap-2 rounded-xl border border-zinc-800 bg-black px-3.5 text-xs font-medium text-white hover:border-pink-500/50 whitespace-nowrap"
+              >
+                <ClipboardList className="h-4 w-4 text-zinc-300" />
+                <span>Конструктор дня</span>
+              </button>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setIsQuickMenuOpen((o) => !o)}
+            aria-label="Быстрое добавление тренировки или активности"
+            aria-expanded={isQuickMenuOpen}
+            className="flex h-14 w-14 items-center justify-center rounded-full bg-pink-600 text-white shadow-xl shadow-pink-950/60 transition-transform hover:bg-pink-500 active:scale-95"
+          >
+            {isQuickMenuOpen ? <X className="h-6 w-6" /> : <Plus className="h-7 w-7" />}
+          </button>
+        </div>
+      )}
+
       <OfflineIndicator />
 
-      {/* Mobile Bottom Tab Bar */}
+      {/* Mobile Bottom 4-Tab Bar (Главный, Дневники, Справочники, Ещё) */}
       <nav
         aria-label="Мобильная навигация"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 grid min-h-16 grid-cols-4 border-t border-zinc-800 bg-black/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 grid min-h-16 grid-cols-4 border-t border-zinc-800 bg-[#050507]/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
       >
         <button
           type="button"
-          onClick={() => setActiveTab('session')}
+          onClick={() => setActiveTab('home')}
           className={`flex flex-col items-center justify-center gap-1 min-h-[48px] py-1.5 transition-colors ${
-            activeTab === 'session' ? 'text-pink-400' : 'text-zinc-400'
+            activeTab === 'home' ? 'text-pink-500' : 'text-zinc-400'
           }`}
         >
-          <Dumbbell className="h-5 w-5" />
-          <span className="text-[11px] font-medium tracking-tight">Тренировка</span>
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.9"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className="h-5 w-5"
+            aria-hidden="true"
+          >
+            <path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-9.5z" />
+          </svg>
+          <span className="text-[11px] font-medium tracking-tight">Главный</span>
         </button>
+
         <button
           type="button"
-          onClick={() => setActiveTab('analytics')}
+          onClick={() => setActiveTab('diaries')}
           className={`flex flex-col items-center justify-center gap-1 min-h-[48px] py-1.5 transition-colors ${
-            activeTab === 'analytics' ? 'text-pink-400' : 'text-zinc-400'
+            activeTab === 'diaries' ? 'text-pink-500' : 'text-zinc-400'
           }`}
         >
-          <BarChart3 className="h-5 w-5" />
-          <span className="text-[11px] font-medium tracking-tight">Аналитика</span>
+          <ClipboardList className="h-5 w-5" />
+          <span className="text-[11px] font-medium tracking-tight">Дневники</span>
         </button>
+
         <button
           type="button"
-          onClick={() => setActiveTab('recovery')}
+          onClick={() => setActiveTab('references')}
           className={`flex flex-col items-center justify-center gap-1 min-h-[48px] py-1.5 transition-colors ${
-            activeTab === 'recovery' ? 'text-pink-400' : 'text-zinc-400'
+            activeTab === 'references' ? 'text-pink-500' : 'text-zinc-400'
           }`}
         >
-          <Waves className="h-5 w-5" />
-          <span className="text-[11px] font-medium tracking-tight">СПА и сон</span>
+          <BookOpen className="h-5 w-5" />
+          <span className="text-[11px] font-medium tracking-tight">Справочники</span>
         </button>
+
         <button
           type="button"
-          onClick={() => setActiveTab('builder')}
+          onClick={() => setActiveTab('more')}
           className={`flex flex-col items-center justify-center gap-1 min-h-[48px] py-1.5 transition-colors ${
-            activeTab === 'builder' ? 'text-pink-400' : 'text-zinc-400'
+            activeTab === 'more' ? 'text-pink-500' : 'text-zinc-400'
           }`}
         >
-          <Sliders className="h-5 w-5" />
-          <span className="text-[11px] font-medium tracking-tight">Программа</span>
+          <MoreHorizontal className="h-5 w-5" />
+          <span className="text-[11px] font-medium tracking-tight">Ещё</span>
         </button>
       </nav>
     </div>
