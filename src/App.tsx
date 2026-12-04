@@ -1,7 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
-  CalendarDays,
   CheckCircle2,
   ClipboardList,
   Dumbbell,
@@ -9,23 +8,18 @@ import {
   Pause,
   Play,
   Plus,
-  RotateCcw,
   Search,
-  Sparkles,
+  TrendingUp,
   Waves,
   X,
 } from 'lucide-react';
 import { SEED_EXERCISES } from './data/exercises';
-import { AiAssistantPanel, type ParsedVoiceCommand } from './components/AiAssistantPanel';
+import { SEED_PROGRAMS } from './data/programs';
+import type { ParsedVoiceCommand } from './components/AiAssistantPanel';
+import { DiariesSection, type DiarySubView } from './components/DiariesSection';
 import { HomeDashboard } from './components/HomeDashboard';
 import { OfflineIndicator, PWAInstallButton } from './components/PwaControls';
-import { SetExecutionRow } from './components/SetExecutionRow';
-import { formatSeconds, TimerChainRunner } from './components/TimerChainRunner';
-import type { Apparatus3DMode } from './components/WeightStack3D';
 
-const WeightStack3D = lazy(() =>
-  import('./components/WeightStack3D').then((m) => ({ default: m.WeightStack3D })),
-);
 const IntensityAnalyticsPanel = lazy(() =>
   import('./components/IntensityAnalyticsPanel').then((m) => ({
     default: m.IntensityAnalyticsPanel,
@@ -36,16 +30,18 @@ const ProgramChainBuilder = lazy(() =>
     default: m.ProgramChainBuilder,
   })),
 );
-const RecoveryAndNutritionPanel = lazy(() =>
-  import('./components/RecoveryAndNutritionPanel').then((m) => ({
-    default: m.RecoveryAndNutritionPanel,
-  })),
-);
 const ExerciseDirectoryPanel = lazy(() =>
   import('./components/ExerciseDirectoryPanel').then((m) => ({
     default: m.ExerciseDirectoryPanel,
   })),
 );
+import {
+  applyWorkoutChangesToPatternDay,
+  createProgramFromWorkout,
+  createSetsForProgramExercises,
+  startWorkoutFromPatternDay,
+  type ActivePatternLink,
+} from './domain/diaryPatterns';
 import { computeWorkoutIntensityReport } from './domain/intensity';
 import {
   computeAdaptiveNutritionTargets,
@@ -60,21 +56,22 @@ import {
 } from './domain/recovery';
 import { computeWorkingWeightAndTonnage } from './domain/setMath';
 import {
-  AMPLITUDE_LABELS,
   applyLiveRestAdjustment,
   buildTimerChainForProgramDay,
-  LATERALITY_LABELS,
   type LiveRestSessionState,
 } from './domain/timerChain';
 import type {
   AthleteAdaptationProfile,
-  EquipmentType,
+  BodyMeasurement,
   ExecutionAmplitude,
   Exercise,
   ExtraActivityLog,
   HistoryExerciseSummary,
   LateralityMode,
   MealLog,
+  MeasurementParamKey,
+  Program,
+  ProgramDay,
   ProgramExercise,
   RestAdjustmentKind,
   SleepLog,
@@ -96,9 +93,7 @@ import {
 } from './utils/nativeBridge';
 
 type ActiveTab = 'home' | 'diaries' | 'references' | 'more';
-type DiaryPane = 'workout' | 'recovery' | 'history';
 type ReferencePane = 'catalog' | 'builder' | 'calculators';
-type MobileSessionPane = 'sets' | 'stack' | 'ai';
 
 const STORAGE_KEY_V3 = 'altgym_state_v3';
 const STORAGE_KEY_V2 = 'altgym_state_v2';
@@ -261,14 +256,56 @@ const INITIAL_MEALS: MealLog[] = [
   },
 ];
 
-function inferApparatusMode(equipment?: EquipmentType): Apparatus3DMode {
-  if (equipment === 'BARBELL' || equipment === 'SMITH' || equipment === 'TRAP_BAR') {
-    return 'BARBELL';
-  }
-  if (equipment === 'DUMBBELL' || equipment === 'KETTLEBELL') {
-    return 'DUMBBELL';
-  }
-  return 'STACK';
+const INITIAL_BODY_MEASUREMENTS: BodyMeasurement[] = [
+  {
+    id: 'bm-1',
+    param: 'bodyweight',
+    value: 80,
+    unit: 'kg',
+    measuredAt: Date.now() - 86400_000,
+  },
+  {
+    id: 'bm-2',
+    param: 'waist',
+    value: 81,
+    unit: 'cm',
+    measuredAt: Date.now() - 86400_000,
+  },
+  {
+    id: 'bm-3',
+    param: 'biceps_flexed',
+    value: 39.5,
+    unit: 'cm',
+    measuredAt: Date.now() - 2 * 86400_000,
+  },
+  {
+    id: 'bm-4',
+    param: 'chest',
+    value: 106,
+    unit: 'cm',
+    measuredAt: Date.now() - 5 * 86400_000,
+  },
+  {
+    id: 'bm-5',
+    param: 'height',
+    value: 180,
+    unit: 'cm',
+    measuredAt: Date.now() - 30 * 86400_000,
+  },
+  {
+    id: 'bm-6',
+    param: 'wrist',
+    value: 17.5,
+    unit: 'cm',
+    measuredAt: Date.now() - 30 * 86400_000,
+  },
+];
+
+function formatSecondsCompact(sec: number): string {
+  const safe = Math.max(0, Math.round(sec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 function buildSetsForProgram(
@@ -321,6 +358,11 @@ function buildSetsForProgram(
 interface PersistedState {
   programExercises?: ProgramExercise[];
   setsByExercise?: Record<string, WorkoutSet[]>;
+  programs?: Program[];
+  customExercises?: Exercise[];
+  bodyMeasurements?: BodyMeasurement[];
+  activePatternLink?: ActivePatternLink | null;
+  hasActiveSessionStarted?: boolean;
   extraActivities?: ExtraActivityLog[];
   sleepLogs?: SleepLog[];
   meals?: MealLog[];
@@ -364,20 +406,42 @@ export default function App() {
   const saved = useMemo(() => loadPersistedState(), []);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('home');
-  const [diaryPane, setDiaryPane] = useState<DiaryPane>('workout');
+  const [diarySubView, setDiarySubView] = useState<DiarySubView>('root');
+  const [openedWorkoutMode, setOpenedWorkoutMode] = useState<'active' | 'history'>('active');
+  const [openedHistoryId, setOpenedHistoryId] = useState<string | null>(null);
   const [refPane, setRefPane] = useState<ReferencePane>('catalog');
-  const [mobilePane, setMobilePane] = useState<MobileSessionPane>('sets');
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [isQuickMenuOpen, setIsQuickMenuOpen] = useState(false);
+
+  const [programs, setPrograms] = useState<Program[]>(
+    () => saved?.programs ?? SEED_PROGRAMS,
+  );
+  const [customExercises, setCustomExercises] = useState<Exercise[]>(
+    () => saved?.customExercises ?? [],
+  );
+  const [bodyMeasurements, setBodyMeasurements] = useState<BodyMeasurement[]>(
+    () => saved?.bodyMeasurements ?? INITIAL_BODY_MEASUREMENTS,
+  );
+  const [activePatternLink, setActivePatternLink] = useState<ActivePatternLink | null>(
+    () => saved?.activePatternLink ?? null,
+  );
+  const [hasActiveSessionStarted, setHasActiveSessionStarted] = useState<boolean>(
+    () => saved?.hasActiveSessionStarted ?? false,
+  );
 
   const [programExercises, setProgramExercises] = useState<ProgramExercise[]>(
     () => saved?.programExercises ?? INITIAL_PROGRAM_EXERCISES,
   );
 
+  const allExercises = useMemo(
+    () => [...SEED_EXERCISES, ...customExercises],
+    [customExercises],
+  );
+
   const exerciseMap = useMemo(
-    () => new Map(SEED_EXERCISES.map((ex) => [ex.id, ex])),
-    [],
+    () => new Map(allExercises.map((ex) => [ex.id, ex])),
+    [allExercises],
   );
 
   const programItems = useMemo(
@@ -451,6 +515,11 @@ export default function App() {
       const payload: PersistedState = {
         programExercises,
         setsByExercise,
+        programs,
+        customExercises,
+        bodyMeasurements,
+        activePatternLink,
+        hasActiveSessionStarted,
         extraActivities,
         sleepLogs,
         meals,
@@ -468,6 +537,11 @@ export default function App() {
   }, [
     programExercises,
     setsByExercise,
+    programs,
+    customExercises,
+    bodyMeasurements,
+    activePatternLink,
+    hasActiveSessionStarted,
     extraActivities,
     sleepLogs,
     meals,
@@ -588,14 +662,14 @@ export default function App() {
     if (!ex) return;
     const nextItem: ProgramExercise = {
       id: `pe-custom-${Date.now()}`,
-      dayId: 'day-demo',
+      dayId: activePatternLink?.dayId ?? 'day-demo',
       exerciseId: ex.id,
       position: programExercises.length + 1,
       supersetGroup: null,
       targetSets: 3,
       targetRepsMin: 10,
       targetRepsMax: 12,
-      targetWeightKg: 20,
+      targetWeightKg: ex.measurementModeDefault === 'REPS_ONLY' || ex.measurementModeDefault === 'TIME' ? 0 : 20,
       executionTarget: ex.measurementModeDefault === 'TIME' ? 'TIME' : 'REPS',
       targetTimeSec: ex.measurementModeDefault === 'TIME' ? 45 : null,
       laterality: ex.lateralityDefault ?? 'BILATERAL',
@@ -610,26 +684,229 @@ export default function App() {
       },
     };
     setProgramExercises((prev) => [...prev, nextItem]);
-    const newSets = buildSetsForProgram([{ programExercise: nextItem, exercise: ex }]);
+    const newSets = createSetsForProgramExercises([{ programExercise: nextItem, exercise: ex }], false);
     setSetsByExercise((prev) => ({
       ...prev,
       ...newSets,
     }));
+    setHasActiveSessionStarted(true);
     showNotice(`Добавлено в тренировку: ${ex.nameRu}`);
   };
 
   const handleRemoveProgramExercise = (id: string) => {
     setProgramExercises((prev) => prev.filter((item) => item.id !== id));
+    setSelectedExerciseIdx(0);
   };
 
   const handleLaunchFromBuilder = () => {
     setSetsByExercise(buildSetsForProgram(programItems));
     setSelectedExerciseIdx(0);
+    setActivePatternLink(null);
+    setHasActiveSessionStarted(true);
     sessionStartRef.current = Date.now();
     jumpToChainStep(0, false);
-    setMobilePane('sets');
-    setDiaryPane('workout');
+    setOpenedWorkoutMode('active');
+    setDiarySubView('workout-detail');
     setActiveTab('diaries');
+  };
+
+  const handleStartEmptyWorkout = () => {
+    setActivePatternLink(null);
+    setProgramExercises([]);
+    setSetsByExercise({});
+    setSelectedExerciseIdx(0);
+    setHasActiveSessionStarted(true);
+    sessionStartRef.current = Date.now();
+    setOpenedWorkoutMode('active');
+    setDiarySubView('workout-detail');
+    setActiveTab('diaries');
+    showNotice('Начата новая пустая тренировка — добавьте упражнения через «+»');
+  };
+
+  const handleStartFromPatternDay = (program: Program, day: ProgramDay) => {
+    const started = startWorkoutFromPatternDay(day, exerciseMap);
+    setProgramExercises(started.programExercises);
+    setSetsByExercise(started.setsByExercise);
+    setSelectedExerciseIdx(0);
+    setActivePatternLink({
+      programId: program.id,
+      dayId: day.id,
+      programName: program.nameRu,
+      dayName: day.nameRu,
+    });
+    setHasActiveSessionStarted(true);
+    sessionStartRef.current = Date.now();
+    jumpToChainStep(0, false);
+    setOpenedWorkoutMode('active');
+    setDiarySubView('workout-detail');
+    setActiveTab('diaries');
+    showNotice(`Старт по паттерну «${day.nameRu}»`);
+  };
+
+  const handleUpdatePatternFromWorkout = () => {
+    if (!activePatternLink) return;
+    setPrograms((prev) =>
+      prev.map((prog) => {
+        if (prog.id !== activePatternLink.programId) return prog;
+        return {
+          ...prog,
+          days: prog.days.map((d) =>
+            d.id === activePatternLink.dayId
+              ? applyWorkoutChangesToPatternDay(d, programExercises, setsByExercise)
+              : d,
+          ),
+        };
+      }),
+    );
+    showNotice(`Паттерн «${activePatternLink.dayName}» обновлён по вашей тренировке`);
+  };
+
+  const handleSaveWorkoutAsProgram = (title: string) => {
+    const newProg = createProgramFromWorkout({
+      title,
+      workoutExercises: programExercises,
+      setsByExercise,
+    });
+    setPrograms((prev) => [newProg, ...prev]);
+    setActivePatternLink({
+      programId: newProg.id,
+      dayId: newProg.days[0].id,
+      programName: newProg.nameRu,
+      dayName: newProg.days[0].nameRu,
+    });
+    showNotice(`Создан новый паттерн «${title}»`);
+  };
+
+  const handleAddExerciseToPatternDay = (
+    programId: string,
+    dayId: string,
+    exercise: Exercise,
+  ) => {
+    setPrograms((prev) =>
+      prev.map((prog) => {
+        if (prog.id !== programId) return prog;
+        return {
+          ...prog,
+          days: prog.days.map((d) => {
+            if (d.id !== dayId) return d;
+            const nextEx: ProgramExercise = {
+              id: `pe-pat-${Date.now()}`,
+              dayId,
+              exerciseId: exercise.id,
+              position: d.exercises.length + 1,
+              supersetGroup: null,
+              targetSets: 3,
+              targetRepsMin: 8,
+              targetRepsMax: 12,
+              targetWeightKg: 20,
+              executionTarget:
+                exercise.measurementModeDefault === 'TIME' ? 'TIME' : 'REPS',
+              targetTimeSec: exercise.measurementModeDefault === 'TIME' ? 45 : null,
+              restSec: 90,
+            };
+            return { ...d, exercises: [...d.exercises, nextEx] };
+          }),
+        };
+      }),
+    );
+    showNotice(`Добавлено в паттерн: ${exercise.nameRu}`);
+  };
+
+  const handleRemoveExerciseFromPatternDay = (
+    programId: string,
+    dayId: string,
+    programExerciseId: string,
+  ) => {
+    setPrograms((prev) =>
+      prev.map((prog) => {
+        if (prog.id !== programId) return prog;
+        return {
+          ...prog,
+          days: prog.days.map((d) =>
+            d.id === dayId
+              ? {
+                  ...d,
+                  exercises: d.exercises.filter((e) => e.id !== programExerciseId),
+                }
+              : d,
+          ),
+        };
+      }),
+    );
+  };
+
+  const handleAddSetToExercise = (programExerciseId: string) => {
+    const pe = programExercises.find((p) => p.id === programExerciseId);
+    const ex = pe ? exerciseMap.get(pe.exerciseId) : null;
+    if (!pe || !ex) return;
+    const list = setsByExercise[programExerciseId] ?? [];
+    const last = list[list.length - 1];
+    if (last) {
+      handleDuplicateSet(programExerciseId, last);
+    } else {
+      const fresh = createSetsForProgramExercises([{ programExercise: pe, exercise: ex }], false);
+      setSetsByExercise((prev) => ({
+        ...prev,
+        [programExerciseId]: (fresh[programExerciseId] ?? []).slice(0, 1),
+      }));
+    }
+  };
+
+  const handleAddBodyMeasurement = (
+    param: MeasurementParamKey,
+    value: number,
+    unit: BodyMeasurement['unit'],
+  ) => {
+    const item: BodyMeasurement = {
+      id: `bm-${Date.now()}`,
+      param,
+      value,
+      unit,
+      measuredAt: Date.now(),
+    };
+    setBodyMeasurements((prev) => [item, ...prev]);
+    if (param === 'bodyweight') setBodyweightKg(value);
+    showNotice('Замер сохранён в дневник');
+  };
+
+  const handleRepeatHistoryWorkout = (entry: WorkoutHistoryEntry) => {
+    const items: Array<{ programExercise: ProgramExercise; exercise: Exercise }> = [];
+    const pes: ProgramExercise[] = [];
+    const uniqueExIds = Array.from(
+      new Set([
+        ...entry.exercisesSummary.map((e) => e.exerciseId),
+        ...entry.setsSnapshot.map((s) => s.exerciseId).filter((x): x is string => Boolean(x)),
+      ]),
+    );
+    uniqueExIds.forEach((exId, idx) => {
+      const ex = exerciseMap.get(exId);
+      if (!ex) return;
+      const summary = entry.exercisesSummary.find((es) => es.exerciseId === exId);
+      const pe: ProgramExercise = {
+        id: `pe-rep-${Date.now()}-${idx}`,
+        dayId: 'day-repeat',
+        exerciseId: ex.id,
+        position: idx + 1,
+        supersetGroup: null,
+        targetSets: Math.max(1, Math.round(summary?.stimulatingSets ?? 3)),
+        targetRepsMin: 8,
+        targetRepsMax: 12,
+        targetWeightKg: summary?.bestWorkingWeightKg ?? 20,
+        restSec: summary?.plannedRestSec ?? 90,
+      };
+      pes.push(pe);
+      items.push({ programExercise: pe, exercise: ex });
+    });
+
+    setProgramExercises(pes);
+    setSetsByExercise(createSetsForProgramExercises(items, false));
+    setActivePatternLink(null);
+    setHasActiveSessionStarted(true);
+    setSelectedExerciseIdx(0);
+    sessionStartRef.current = Date.now();
+    setOpenedWorkoutMode('active');
+    setDiarySubView('workout-detail');
+    showNotice(`Повтор тренировки «${entry.title}» запущен`);
   };
 
   const currentItem = programItems[selectedExerciseIdx] ?? programItems[0] ?? null;
@@ -792,6 +1069,7 @@ export default function App() {
         ? timerState.elapsedSec
         : Math.max(0, (setItem.plannedRestSec ?? timerState.plannedSec ?? 90) + netAdjustmentSec);
 
+    setHasActiveSessionStarted(true);
     updateSet(workoutExerciseId, setItem.id, {
       isDone: true,
       restSecUsed: recordedRestSec,
@@ -938,9 +1216,13 @@ export default function App() {
     };
   }, [allWorkoutSets]);
 
-  const handleFinishWorkoutToHistory = () => {
+  const handleFinishWorkoutToHistory = (updatePatternAlso = false) => {
     const doneSets = allWorkoutSets.filter((s) => s.isDone);
     if (doneSets.length === 0) return;
+
+    if (updatePatternAlso && activePatternLink) {
+      handleUpdatePatternFromWorkout();
+    }
 
     const exercisesSummary: HistoryExerciseSummary[] = [];
     const setsSnapshot: Array<WorkoutSet & { exerciseId?: string }> = [];
@@ -960,12 +1242,10 @@ export default function App() {
         setsSnapshot.push({ ...s, exerciseId: exercise.id });
       }
       const first = exSets[0];
-      const latLabel = LATERALITY_LABELS[first.laterality ?? 'BILATERAL']?.short ?? '';
-      const ampLabel = AMPLITUDE_LABELS[first.amplitude ?? 'FULL']?.short ?? '';
       exercisesSummary.push({
         exerciseId: exercise.id,
         exerciseNameRu: exercise.nameRu,
-        amplitudeSummary: `${latLabel} · ${ampLabel}`,
+        amplitudeSummary: `${first.amplitude ?? 'FULL'}`,
         bestWorkingWeightKg: bestWeight,
         avgRestUsedSec: restCount > 0 ? Math.round(restSum / restCount) : pe.restSec,
         plannedRestSec: pe.restSec,
@@ -975,7 +1255,9 @@ export default function App() {
 
     const entry: WorkoutHistoryEntry = {
       id: `hist-${Date.now()}`,
-      title: `Тренировка (${programItems.map((p) => p.exercise.nameRu.split(' ')[0]).slice(0, 2).join(' + ')})`,
+      title: activePatternLink
+        ? `${activePatternLink.programName}: ${activePatternLink.dayName}`
+        : `Тренировка (${programItems.map((p) => p.exercise.nameRu.split(' ')[0]).slice(0, 2).join(' + ')})`,
       finishedAt: Date.now(),
       durationSec: Math.max(300, Math.round((Date.now() - sessionStartRef.current) / 1000)),
       qualityScore: intensityReport.qualityScore,
@@ -989,15 +1271,22 @@ export default function App() {
     };
 
     setWorkoutHistory((prev) => [entry, ...prev].slice(0, 30));
-    showNotice('Тренировка сохранена в историю и учтена в тренде ЦНС');
+    setHasActiveSessionStarted(false);
+    setOpenedWorkoutMode('history');
+    setOpenedHistoryId(entry.id);
+    setDiarySubView('root');
+    showNotice('Тренировка завершена и сохранена в дневник');
   };
 
   const handleExportBackup = () => {
     const payload = {
-      version: 2,
+      version: 3,
       exportedAt: new Date().toISOString(),
       programExercises,
       setsByExercise,
+      programs,
+      customExercises,
+      bodyMeasurements,
       extraActivities,
       sleepLogs,
       meals,
@@ -1022,6 +1311,9 @@ export default function App() {
       const parsed = JSON.parse(text) as PersistedState;
       if (Array.isArray(parsed.programExercises)) setProgramExercises(parsed.programExercises);
       if (parsed.setsByExercise) setSetsByExercise(parsed.setsByExercise);
+      if (Array.isArray(parsed.programs)) setPrograms(parsed.programs);
+      if (Array.isArray(parsed.customExercises)) setCustomExercises(parsed.customExercises);
+      if (Array.isArray(parsed.bodyMeasurements)) setBodyMeasurements(parsed.bodyMeasurements);
       if (Array.isArray(parsed.extraActivities)) setExtraActivities(parsed.extraActivities);
       if (Array.isArray(parsed.sleepLogs)) setSleepLogs(parsed.sleepLogs);
       if (Array.isArray(parsed.meals)) setMeals(parsed.meals);
@@ -1060,28 +1352,37 @@ export default function App() {
   };
 
   const activeStep = timerChain[activeStepIndex] ?? null;
-  const isActiveWorkoutView = activeTab === 'diaries' && diaryPane === 'workout';
+  const isActiveWorkoutView =
+    activeTab === 'diaries' &&
+    (diarySubView === 'workout-detail' || diarySubView === 'exercise-detail') &&
+    openedWorkoutMode === 'active';
 
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const exercises = q
-      ? SEED_EXERCISES.filter(
-          (ex) =>
-            ex.nameRu.toLowerCase().includes(q) ||
-            ex.nameEn.toLowerCase().includes(q) ||
-            ex.aliases.some((a) => a.toLowerCase().includes(q)),
-        ).slice(0, 8)
-      : SEED_EXERCISES.slice(0, 6);
+      ? allExercises
+          .filter(
+            (ex) =>
+              ex.nameRu.toLowerCase().includes(q) ||
+              ex.nameEn.toLowerCase().includes(q) ||
+              ex.aliases.some((a) => a.toLowerCase().includes(q)),
+          )
+          .slice(0, 8)
+      : allExercises.slice(0, 6);
     const sessions = q
       ? workoutHistory.filter((h) => h.title.toLowerCase().includes(q)).slice(0, 4)
       : workoutHistory.slice(0, 3);
     return { exercises, sessions };
-  }, [searchQuery, workoutHistory]);
+  }, [searchQuery, workoutHistory, allExercises]);
 
   return (
     <div className="min-h-screen bg-[#050507] text-white antialiased">
       {/* Top App Bar: GymUp-clean mobile header + 3-Zone Desktop Navigation */}
-      <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-[#050507]/95 pt-[env(safe-area-inset-top)] backdrop-blur-md">
+      <header
+        className={`${
+          activeTab === 'diaries' && diarySubView !== 'root' ? 'hidden md:block ' : ''
+        }sticky top-0 z-30 border-b border-zinc-800/80 bg-[#050507]/95 pt-[env(safe-area-inset-top)] backdrop-blur-md`}
+      >
         <div className="mx-auto flex h-14 md:h-auto max-w-7xl items-center justify-between gap-3 px-4 md:px-6 md:py-3.5">
           <div className="flex items-center gap-3 min-w-0">
             <a
@@ -1095,7 +1396,7 @@ export default function App() {
               ALT<span className="text-pink-500">GYM</span>
             </a>
 
-            {/* Mobile Top Header Title (mirrors GymUp top bar "Главный") */}
+            {/* Mobile Top Header Title (mirrors GymUp top bar "Главный" / "Дневники") */}
             <h1 className="md:hidden truncate text-xl font-semibold tracking-tight text-white">
               {TAB_TITLES_RU[activeTab]}
             </h1>
@@ -1119,7 +1420,10 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('diaries')}
+              onClick={() => {
+                setDiarySubView('root');
+                setActiveTab('diaries');
+              }}
               className={`whitespace-nowrap shrink-0 transition-colors ${
                 activeTab === 'diaries'
                   ? 'text-white underline decoration-pink-500 decoration-2 underline-offset-8'
@@ -1152,9 +1456,19 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Right Action Controls: Search + PWA Install + Start/Reset */}
-          <div className="flex items-center gap-2 shrink-0">
+          {/* Right Action Controls: Analytics on mobile Diaries root + Search + PWA Install + Start */}
+          <div className="flex items-center gap-1.5 shrink-0">
             <PWAInstallButton />
+            {activeTab === 'diaries' && diarySubView === 'root' && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('more')}
+                aria-label="Перейти к аналитике и прогрессу"
+                className="md:hidden flex h-10 w-10 items-center justify-center rounded-xl text-white transition-colors hover:bg-zinc-900"
+              >
+                <TrendingUp className="h-5 w-5" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setIsSearchOpen(true)}
@@ -1166,7 +1480,9 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                setDiaryPane('workout');
+                setHasActiveSessionStarted(true);
+                setOpenedWorkoutMode('active');
+                setDiarySubView('workout-detail');
                 setActiveTab('diaries');
               }}
               className="hidden md:flex h-9 items-center gap-1.5 rounded-xl bg-pink-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-pink-500 whitespace-nowrap shrink-0"
@@ -1209,7 +1525,7 @@ export default function App() {
                   {activeStep?.label ?? activeStep?.exerciseName ?? 'Таймер цепочки'}
                 </p>
                 <p className="font-mono-num text-sm font-bold text-white">
-                  {formatSeconds(timerState.remainingSec)}
+                  {formatSecondsCompact(timerState.remainingSec)}
                 </p>
               </div>
             </div>
@@ -1226,7 +1542,8 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setDiaryPane('workout');
+                  setOpenedWorkoutMode('active');
+                  setDiarySubView('workout-detail');
                   setActiveTab('diaries');
                 }}
                 className="h-8 rounded-lg bg-zinc-800 px-2.5 text-xs font-medium text-white hover:bg-zinc-700"
@@ -1245,467 +1562,119 @@ export default function App() {
             activeExerciseCount={programItems.length}
             cnsReport={cnsReport}
             onStartWorkout={() => {
-              setDiaryPane('workout');
+              setHasActiveSessionStarted(true);
+              setOpenedWorkoutMode('active');
+              setDiarySubView('workout-detail');
               setActiveTab('diaries');
             }}
             onOpenAnalytics={() => setActiveTab('more')}
             onOpenHistory={() => {
-              setDiaryPane('history');
+              setDiarySubView('root');
               setActiveTab('diaries');
             }}
           />
         )}
 
-        {/* TAB 2: DIARIES (ДНЕВНИКИ: ТРЕНИРОВКА / СПА, СОН И ПИТАНИЕ / ИСТОРИЯ) */}
+        {/* TAB 2: DIARIES (ДНЕВНИКИ — ИЕРАРХИЯ КАК В GYMUP: ДНЕВНИКИ -> ТРЕНИРОВКА -> УПРАЖНЕНИЕ / ПРОГРАММЫ / ЗАМЕРЫ) */}
         {activeTab === 'diaries' && (
-          <div className="flex flex-col gap-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div
-                role="tablist"
-                aria-label="Дневники"
-                className="inline-flex rounded-xl border border-zinc-800 bg-zinc-950 p-1 text-xs font-medium"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={diaryPane === 'workout'}
-                  onClick={() => setDiaryPane('workout')}
-                  className={`flex items-center gap-1.5 rounded-lg px-3 py-2 transition-colors ${
-                    diaryPane === 'workout'
-                      ? 'bg-pink-600 text-white'
-                      : 'text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  <Dumbbell className="h-3.5 w-3.5" />
-                  <span>Тренировка</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={diaryPane === 'recovery'}
-                  onClick={() => setDiaryPane('recovery')}
-                  className={`flex items-center gap-1.5 rounded-lg px-3 py-2 transition-colors ${
-                    diaryPane === 'recovery'
-                      ? 'bg-pink-600 text-white'
-                      : 'text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  <Waves className="h-3.5 w-3.5" />
-                  <span>СПА, сон и питание</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={diaryPane === 'history'}
-                  onClick={() => setDiaryPane('history')}
-                  className={`flex items-center gap-1.5 rounded-lg px-3 py-2 transition-colors ${
-                    diaryPane === 'history'
-                      ? 'bg-pink-600 text-white'
-                      : 'text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  <CalendarDays className="h-3.5 w-3.5" />
-                  <span>История ({workoutHistory.length})</span>
-                </button>
-              </div>
-
-              {diaryPane === 'workout' && (
-                <button
-                  type="button"
-                  onClick={handleLaunchFromBuilder}
-                  className="flex h-9 items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-zinc-200 hover:border-pink-500/50"
-                >
-                  <RotateCcw className="h-3.5 w-3.5 text-pink-400" />
-                  <span>Сбросить сессию</span>
-                </button>
-              )}
-            </div>
-
-            {diaryPane === 'recovery' ? (
-              <Suspense
-                fallback={
-                  <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-6 text-sm text-zinc-400">
-                    Загрузка модуля СПА, сна и питания...
-                  </div>
-                }
-              >
-                <RecoveryAndNutritionPanel
-                  activities={extraActivities}
-                  sleepLogs={sleepLogs}
-                  meals={meals}
-                  adaptationProfile={adaptationProfile}
-                  cnsReport={cnsReport}
-                  spaTemplates={spaTemplates}
-                  adaptiveNutrition={adaptiveNutrition}
-                  bodyweightKg={bodyweightKg}
-                  gatewayProfileId={gatewayProfileId}
-                  autoFailover={autoFailover}
-                  onChangeBodyweightKg={setBodyweightKg}
-                  onApplySpaTemplate={handleApplySpaTemplate}
-                  onSaveCurrentAsTemplate={handleSaveCurrentAsTemplate}
-                  onRemoveSpaTemplate={(id) =>
-                    setSpaTemplates((prev) => prev.filter((t) => t.id !== id))
-                  }
-                  onAddActivity={(act) => setExtraActivities((prev) => [act, ...prev])}
-                  onRemoveActivity={(id) =>
-                    setExtraActivities((prev) => prev.filter((a) => a.id !== id))
-                  }
-                  onAddSleep={(s) => setSleepLogs((prev) => [s, ...prev])}
-                  onRemoveSleep={(id) => setSleepLogs((prev) => prev.filter((s) => s.id !== id))}
-                  onUpdateProfile={(patch) =>
-                    setAdaptationProfile((prev) => ({ ...prev, ...patch }))
-                  }
-                  onAddMeal={(meal) => setMeals((prev) => [meal, ...prev])}
-                  onRemoveMeal={(id) => setMeals((prev) => prev.filter((m) => m.id !== id))}
-                />
-              </Suspense>
-            ) : diaryPane === 'history' ? (
-              <section
-                aria-label="Дневник выполненных тренировок"
-                className="flex flex-col gap-3 rounded-2xl border border-zinc-800 bg-[#141418] p-4 sm:p-5"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
-                  <div>
-                    <h2 className="text-base font-semibold text-white">
-                      Журнал тренировок ({workoutHistory.length})
-                    </h2>
-                    <p className="text-xs text-zinc-400">
-                      Все завершённые тренировки отображаются в календаре и графиках на Главном экране
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleFinishWorkoutToHistory}
-                    disabled={sessionTotals.completedSets === 0}
-                    className="flex h-9 items-center gap-1.5 rounded-xl bg-pink-600 px-3 text-xs font-semibold text-white hover:bg-pink-500 disabled:opacity-40"
-                  >
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                    <span>Сохранить текущую</span>
-                  </button>
-                </div>
-
-                <div className="grid gap-3 md:grid-cols-2">
-                  {workoutHistory.map((entry) => {
-                    const d = new Date(entry.finishedAt);
-                    const dateStr = d.toLocaleDateString('ru-RU', {
-                      day: '2-digit',
-                      month: '2-digit',
-                      year: 'numeric',
-                    });
-                    return (
-                      <article
-                        key={entry.id}
-                        className="flex flex-col gap-2 rounded-xl border border-zinc-800 bg-black/75 p-3.5 text-xs"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <p className="font-semibold text-white">{entry.title}</p>
-                            <p className="font-mono-num mt-0.5 text-zinc-400">
-                              {dateStr} · {Math.round(entry.durationSec / 60)} мин
-                            </p>
-                          </div>
-                          <span className="font-mono-num rounded-lg border border-pink-500/40 bg-pink-950/30 px-2 py-0.5 text-pink-300">
-                            {entry.qualityScore}/100
-                          </span>
-                        </div>
-                        <div className="font-mono-num flex flex-wrap gap-3 border-t border-zinc-800/80 pt-2 text-zinc-300">
-                          <span>{entry.completedSets} подх.</span>
-                          <span>{entry.totalTonnageKg.toLocaleString('ru-RU')} кг</span>
-                          <span>ЦНС {entry.cnsOverloadPct}%</span>
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              </section>
-            ) : (
-              /* Active Workout Session */
-              <div className="grid gap-5 lg:grid-cols-12 lg:gap-6">
-                {/* Mobile Live Timer & Tool Switcher */}
-                <div className="flex min-w-0 flex-col gap-3 lg:hidden">
-                  <div className="flex items-center justify-between gap-2 rounded-2xl border border-zinc-800 bg-zinc-950 px-3 py-2.5">
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <button
-                        type="button"
-                        onClick={() => setIsTimerRunning((r) => !r)}
-                        aria-label={isTimerRunning ? 'Пауза таймера' : 'Запустить таймер'}
-                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-pink-600 text-white active:scale-95"
-                      >
-                        {isTimerRunning ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-                      </button>
-                      <div className="min-w-0">
-                        <div className="font-mono-num text-xl font-bold leading-none text-white">
-                          {formatSeconds(timerState.remainingSec)}
-                        </div>
-                        <p className="mt-1 truncate text-[11px] text-zinc-400">
-                          Качество <strong className="text-pink-400">{intensityReport.qualityScore}</strong> · ЦНС{' '}
-                          <strong className="text-white">{cnsReport.cnsOverloadPct}%</strong>
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setTimerState((prev) => applyLiveRestAdjustment(prev, 15, 'EXTEND_15'))
-                        }
-                        className="font-mono-num h-10 rounded-xl border border-zinc-800 bg-black px-2.5 text-xs font-medium text-white active:scale-95"
-                      >
-                        +15с
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setTimerState((prev) =>
-                            applyLiveRestAdjustment(prev, 15, 'INTRA_PAUSE_15'),
-                          )
-                        }
-                        className="font-mono-num h-10 rounded-xl border border-pink-500/40 bg-pink-500/15 px-2.5 text-xs font-medium text-pink-300 active:scale-95"
-                      >
-                        Пауза
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Mobile Session Sub-Pane Segmented Switcher */}
-                  <div className="grid grid-cols-3 gap-1 rounded-2xl border border-zinc-800 bg-zinc-950 p-1 text-[11px] font-medium sm:text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setMobilePane('sets')}
-                      className={`h-10 truncate rounded-xl px-1.5 transition-colors ${
-                        mobilePane === 'sets' ? 'bg-pink-600 text-white' : 'text-zinc-400'
-                      }`}
-                    >
-                      Подходы ({currentSets.length})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setMobilePane('stack')}
-                      className={`h-10 truncate rounded-xl px-1.5 transition-colors ${
-                        mobilePane === 'stack' ? 'bg-pink-600 text-white' : 'text-zinc-400'
-                      }`}
-                    >
-                      3D-стек · {activeStackWeightKg}кг
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setMobilePane('ai')}
-                      className={`h-10 truncate rounded-xl px-1.5 transition-colors ${
-                        mobilePane === 'ai' ? 'bg-pink-600 text-white' : 'text-zinc-400'
-                      }`}
-                    >
-                      AI-голос
-                    </button>
-                  </div>
-                </div>
-
-                {/* Main Workout Execution Column */}
-                <section
-                  className={`${
-                    mobilePane === 'sets' ? 'flex' : 'hidden'
-                  } min-w-0 lg:flex flex-col gap-4 lg:gap-5 lg:col-span-7`}
-                >
-                  <div className="flex flex-wrap items-end justify-between gap-4 border-b border-zinc-800/80 pb-3.5">
-                    <div>
-                      <h2 className="text-lg sm:text-xl font-semibold text-white">
-                        Активная тренировка · Вариативные подходы
-                      </h2>
-                      <p className="mt-1 text-xs sm:text-sm text-zinc-400">
-                        Качество:{' '}
-                        <span className="font-mono-num text-pink-400">
-                          {intensityReport.qualityScore}/100
-                        </span>{' '}
-                        · ЦНС:{' '}
-                        <span className="font-mono-num text-white">
-                          {cnsReport.cnsOverloadPct}%
-                        </span>{' '}
-                        · Подходов:{' '}
-                        <span className="font-mono-num text-white">
-                          {sessionTotals.completedSets}
-                        </span>{' '}
-                        · Тоннаж:{' '}
-                        <span className="font-mono-num text-zinc-200">
-                          {sessionTotals.totalTonnageKg} кг
-                        </span>
-                      </p>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={handleFinishWorkoutToHistory}
-                      disabled={sessionTotals.completedSets === 0}
-                      className="flex h-10 items-center gap-1.5 rounded-xl border border-pink-500/40 bg-pink-600/15 px-3.5 text-xs font-semibold text-pink-200 hover:bg-pink-600/25 disabled:opacity-40 whitespace-nowrap shrink-0"
-                    >
-                      <CheckCircle2 className="h-4 w-4" />
-                      <span>Завершить в историю</span>
-                    </button>
-                  </div>
-
-                  {/* Exercise Switcher Tabs */}
-                  <div
-                    role="tablist"
-                    aria-label="Упражнения тренировки"
-                    className="flex gap-1.5 overflow-x-auto rounded-2xl border border-zinc-800 bg-zinc-950/90 p-1.5"
-                  >
-                    {programItems.map((item, idx) => {
-                      const sets = setsByExercise[item.programExercise.id] ?? [];
-                      const doneCount = sets.filter((s) => s.isDone).length;
-                      const isActive = idx === selectedExerciseIdx;
-                      return (
-                        <button
-                          key={item.programExercise.id}
-                          role="tab"
-                          aria-selected={isActive}
-                          type="button"
-                          onClick={() => setSelectedExerciseIdx(idx)}
-                          className={`flex min-h-[44px] items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                            isActive
-                              ? 'bg-pink-600 text-white'
-                              : 'text-zinc-400 hover:text-white'
-                          }`}
-                        >
-                          {item.programExercise.label && (
-                            <span
-                              className={`font-mono-num ${
-                                isActive ? 'text-white/90' : 'text-pink-400'
-                              }`}
-                            >
-                              {item.programExercise.label}
-                            </span>
-                          )}
-                          <span>{item.exercise.nameRu}</span>
-                          <span
-                            className={`font-mono-num ${
-                              isActive ? 'text-white/80' : 'text-zinc-500'
-                            }`}
-                          >
-                            {doneCount}/{sets.length}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {/* Active Exercise Sets */}
-                  {currentItem ? (
-                    <div className="flex flex-col gap-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h3 className="text-base font-semibold text-white">
-                          {currentItem.exercise.nameRu}
-                        </h3>
-                        <div className="flex items-center gap-1.5">
-                          {activeTargetSet && smartSuggestion && (
-                            <button
-                              type="button"
-                              onClick={() => handleApplySmartSuggestion(activeTargetSet)}
-                              className="flex h-11 items-center gap-1.5 rounded-xl border border-pink-500/35 bg-pink-950/25 px-3 text-xs font-medium text-pink-200 hover:bg-pink-950/45 whitespace-nowrap shrink-0"
-                            >
-                              <Sparkles className="h-3.5 w-3.5 text-pink-400" />
-                              <span>Автоплан</span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={handleAddEmptySet}
-                            className="flex h-11 items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-white hover:border-pink-500/45 hover:bg-zinc-900 whitespace-nowrap shrink-0"
-                          >
-                            <Plus className="h-4 w-4 text-pink-400" />
-                            <span>Добавить подход</span>
-                          </button>
-                        </div>
-                      </div>
-
-                      {currentSets.map((setItem, sIdx) => (
-                        <SetExecutionRow
-                          key={setItem.id}
-                          setItem={setItem}
-                          index={sIdx}
-                          isActiveSet={setItem.id === activeTargetSet?.id}
-                          weightStepKg={currentItem.exercise.defaultWeightStepKg}
-                          autofillSuggestion={
-                            setItem.id === activeTargetSet?.id ? smartSuggestion : null
-                          }
-                          onApplyAutofill={() => handleApplySmartSuggestion(setItem)}
-                          onUpdate={(patch) =>
-                            updateSet(currentItem.programExercise.id, setItem.id, patch)
-                          }
-                          onConfirm={() =>
-                            handleConfirmSet(currentItem.programExercise.id, setItem)
-                          }
-                          onDuplicate={() =>
-                            handleDuplicateSet(currentItem.programExercise.id, setItem)
-                          }
-                        />
-                      ))}
-                    </div>
-                  ) : (
-                    <p className="rounded-2xl border border-zinc-800 p-6 text-sm text-zinc-400">
-                      В дне пока нет упражнений. Перейдите в «Справочники» → «Конструктор», чтобы добавить их.
-                    </p>
-                  )}
-                </section>
-
-                {/* Right Column: Calibrated 3D Equipment + Timer Chain + AI Walkie-Talkie */}
-                <aside
-                  className={`${
-                    mobilePane === 'sets' ? 'hidden' : 'flex'
-                  } min-w-0 lg:flex flex-col gap-5 lg:col-span-5`}
-                >
-                  <div className={mobilePane === 'stack' ? 'block' : 'hidden lg:block'}>
-                    <Suspense
-                      fallback={
-                        <div className="flex h-64 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-950 text-xs text-zinc-400">
-                          Инициализация 3D-тренажёра...
-                        </div>
-                      }
-                    >
-                      <WeightStack3D
-                        weightKg={activeStackWeightKg}
-                        exerciseName={currentItem?.exercise.nameRu ?? 'Блочный стек'}
-                        weightStepKg={currentItem?.exercise.defaultWeightStepKg ?? 5}
-                        defaultApparatusMode={inferApparatusMode(currentItem?.exercise.equipment)}
-                        liftTrigger={stackLiftTrigger}
-                        isMuted={isAudioMuted}
-                        onToggleMute={() => setIsAudioMuted((m) => !m)}
-                        onAdjustWeight={handleAdjustStackWeight}
-                      />
-                    </Suspense>
-                  </div>
-
-                  <div className={mobilePane === 'stack' ? 'block' : 'hidden lg:block'}>
-                    <TimerChainRunner
-                      steps={timerChain}
-                      activeStepIndex={activeStepIndex}
-                      timerState={timerState}
-                      isRunning={isTimerRunning}
-                      onToggleRun={() => setIsTimerRunning((r) => !r)}
-                      onSkipStep={() => jumpToChainStep(activeStepIndex + 1, isTimerRunning)}
-                      onResetStep={() => jumpToChainStep(activeStepIndex, false)}
-                      onSelectStep={(idx) => jumpToChainStep(idx, false)}
-                      onAdjustRest={(delta, kind: RestAdjustmentKind) => {
-                        setTimerState((prev) => applyLiveRestAdjustment(prev, delta, kind));
-                      }}
-                    />
-                  </div>
-
-                  <div className={mobilePane === 'ai' ? 'block' : 'hidden lg:block'}>
-                    <AiAssistantPanel
-                      activeExerciseName={currentItem?.exercise.nameRu ?? 'Упражнение'}
-                      currentWeightKg={activeStackWeightKg}
-                      gatewayProfileId={gatewayProfileId}
-                      autoFailover={autoFailover}
-                      isMuted={isAudioMuted}
-                      onChangeGateway={setGatewayProfileId}
-                      onToggleFailover={setAutoFailover}
-                      onExecuteCommand={handleExecuteVoiceCommand}
-                      onApplyMovementForm={handleApplyMovementForm}
-                    />
-                  </div>
-                </aside>
-              </div>
-            )}
-          </div>
+          <DiariesSection
+            subView={diarySubView}
+            onChangeSubView={setDiarySubView}
+            openedWorkoutMode={openedWorkoutMode}
+            openedHistoryId={openedHistoryId}
+            onOpenActiveWorkout={() => {
+              setHasActiveSessionStarted(true);
+              setOpenedWorkoutMode('active');
+              setDiarySubView('workout-detail');
+            }}
+            onOpenHistoryWorkout={(historyId) => {
+              setOpenedWorkoutMode('history');
+              setOpenedHistoryId(historyId);
+              setDiarySubView('workout-detail');
+            }}
+            hasActiveSessionStarted={hasActiveSessionStarted}
+            workoutStartedAt={sessionStartRef.current}
+            activePatternLink={activePatternLink}
+            programs={programs}
+            allExercises={allExercises}
+            programItems={programItems}
+            setsByExercise={setsByExercise}
+            selectedExerciseIdx={selectedExerciseIdx}
+            onSelectExerciseIdx={setSelectedExerciseIdx}
+            workoutHistory={workoutHistory}
+            bodyMeasurements={bodyMeasurements}
+            bodyweightKg={bodyweightKg}
+            onChangeBodyweightKg={setBodyweightKg}
+            onAddBodyMeasurement={handleAddBodyMeasurement}
+            onStartEmptyWorkout={handleStartEmptyWorkout}
+            onStartFromPatternDay={handleStartFromPatternDay}
+            onUpdatePatternFromWorkout={handleUpdatePatternFromWorkout}
+            onSaveWorkoutAsProgram={handleSaveWorkoutAsProgram}
+            onAddExerciseToPatternDay={handleAddExerciseToPatternDay}
+            onRemoveExerciseFromPatternDay={handleRemoveExerciseFromPatternDay}
+            onAddExerciseToWorkout={handleAddProgramExercise}
+            onRemoveExerciseFromWorkout={handleRemoveProgramExercise}
+            onCreateCustomExercise={(ex) => setCustomExercises((prev) => [ex, ...prev])}
+            onAddSetToExercise={handleAddSetToExercise}
+            onUpdateSet={updateSet}
+            onConfirmSet={handleConfirmSet}
+            onDuplicateSet={handleDuplicateSet}
+            smartSuggestion={smartSuggestion}
+            onApplySmartSuggestion={handleApplySmartSuggestion}
+            onFinishWorkoutToHistory={handleFinishWorkoutToHistory}
+            onResetActiveSession={handleLaunchFromBuilder}
+            onRepeatHistoryWorkout={handleRepeatHistoryWorkout}
+            intensityReport={intensityReport}
+            cnsReport={cnsReport}
+            cnsTrend={cnsTrendAndAuto.points}
+            activeStackWeightKg={activeStackWeightKg}
+            stackLiftTrigger={stackLiftTrigger}
+            isAudioMuted={isAudioMuted}
+            onToggleAudioMute={() => setIsAudioMuted((m) => !m)}
+            onAdjustStackWeight={handleAdjustStackWeight}
+            timerChain={timerChain}
+            activeStepIndex={activeStepIndex}
+            timerState={timerState}
+            isTimerRunning={isTimerRunning}
+            onToggleTimerRun={() => setIsTimerRunning((r) => !r)}
+            onJumpToChainStep={jumpToChainStep}
+            onAdjustRestTimer={(delta, kind: RestAdjustmentKind) =>
+              setTimerState((prev) => applyLiveRestAdjustment(prev, delta, kind))
+            }
+            gatewayProfileId={gatewayProfileId}
+            autoFailover={autoFailover}
+            onChangeGateway={setGatewayProfileId}
+            onToggleFailover={setAutoFailover}
+            onExecuteVoiceCommand={handleExecuteVoiceCommand}
+            onApplyMovementForm={handleApplyMovementForm}
+            extraActivities={extraActivities}
+            sleepLogs={sleepLogs}
+            meals={meals}
+            adaptationProfile={adaptationProfile}
+            spaTemplates={spaTemplates}
+            adaptiveNutrition={adaptiveNutrition}
+            onApplySpaTemplate={handleApplySpaTemplate}
+            onSaveCurrentAsTemplate={handleSaveCurrentAsTemplate}
+            onRemoveSpaTemplate={(id) =>
+              setSpaTemplates((prev) => prev.filter((t) => t.id !== id))
+            }
+            onAddActivity={(act) => setExtraActivities((prev) => [act, ...prev])}
+            onRemoveActivity={(id) =>
+              setExtraActivities((prev) => prev.filter((a) => a.id !== id))
+            }
+            onAddSleep={(s) => setSleepLogs((prev) => [s, ...prev])}
+            onRemoveSleep={(id) =>
+              setSleepLogs((prev) => prev.filter((s) => s.id !== id))
+            }
+            onUpdateProfile={(patch) =>
+              setAdaptationProfile((prev) => ({ ...prev, ...patch }))
+            }
+            onAddMeal={(meal) => setMeals((prev) => [meal, ...prev])}
+            onRemoveMeal={(id) =>
+              setMeals((prev) => prev.filter((m) => m.id !== id))
+            }
+            onOpenAnalytics={() => setActiveTab('more')}
+          />
         )}
 
         {/* TAB 3: REFERENCES (СПРАВОЧНИКИ: КАТАЛОГ / КОНСТРУКТОР / КАЛЬКУЛЯТОРЫ) */}
@@ -1816,7 +1785,7 @@ export default function App() {
                 setAdaptationProfile(prof);
                 showNotice('Профиль адаптации откалиброван по вашей истории');
               }}
-              onFinishWorkoutToHistory={handleFinishWorkoutToHistory}
+              onFinishWorkoutToHistory={() => handleFinishWorkoutToHistory(false)}
               onExportBackup={handleExportBackup}
               onImportBackup={handleImportBackup}
             />
@@ -1878,7 +1847,8 @@ export default function App() {
                     onClick={() => {
                       handleAddProgramExercise(ex.id);
                       setIsSearchOpen(false);
-                      setDiaryPane('workout');
+                      setOpenedWorkoutMode('active');
+                      setDiarySubView('workout-detail');
                       setActiveTab('diaries');
                     }}
                     className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-pink-600 px-2.5 font-semibold text-white hover:bg-pink-500"
@@ -1900,7 +1870,9 @@ export default function App() {
                       type="button"
                       onClick={() => {
                         setIsSearchOpen(false);
-                        setDiaryPane('history');
+                        setOpenedWorkoutMode('history');
+                        setOpenedHistoryId(h.id);
+                        setDiarySubView('workout-detail');
                         setActiveTab('diaries');
                       }}
                       className="flex items-center justify-between gap-2 rounded-xl border border-zinc-800/80 bg-black/70 px-3 py-2 text-left text-xs hover:border-pink-500/50"
@@ -1932,7 +1904,9 @@ export default function App() {
                 role="menuitem"
                 onClick={() => {
                   setIsQuickMenuOpen(false);
-                  setDiaryPane('workout');
+                  setHasActiveSessionStarted(true);
+                  setOpenedWorkoutMode('active');
+                  setDiarySubView('workout-detail');
                   setActiveTab('diaries');
                 }}
                 className="flex h-10 items-center gap-2 rounded-xl bg-pink-600 px-3.5 text-xs font-semibold text-white hover:bg-pink-500 whitespace-nowrap"
@@ -1945,7 +1919,7 @@ export default function App() {
                 role="menuitem"
                 onClick={() => {
                   setIsQuickMenuOpen(false);
-                  setDiaryPane('recovery');
+                  setDiarySubView('recovery');
                   setActiveTab('diaries');
                 }}
                 className="flex h-10 items-center gap-2 rounded-xl border border-zinc-800 bg-black px-3.5 text-xs font-medium text-white hover:border-pink-500/50 whitespace-nowrap"
@@ -1958,13 +1932,13 @@ export default function App() {
                 role="menuitem"
                 onClick={() => {
                   setIsQuickMenuOpen(false);
-                  setRefPane('builder');
-                  setActiveTab('references');
+                  setDiarySubView('all-programs');
+                  setActiveTab('diaries');
                 }}
                 className="flex h-10 items-center gap-2 rounded-xl border border-zinc-800 bg-black px-3.5 text-xs font-medium text-white hover:border-pink-500/50 whitespace-nowrap"
               >
                 <ClipboardList className="h-4 w-4 text-zinc-300" />
-                <span>Конструктор дня</span>
+                <span>Выбрать паттерн</span>
               </button>
             </div>
           )}
@@ -2012,7 +1986,10 @@ export default function App() {
 
         <button
           type="button"
-          onClick={() => setActiveTab('diaries')}
+          onClick={() => {
+            setDiarySubView('root');
+            setActiveTab('diaries');
+          }}
           className={`flex flex-col items-center justify-center gap-1 min-h-[48px] py-1.5 transition-colors ${
             activeTab === 'diaries' ? 'text-pink-500' : 'text-zinc-400'
           }`}
